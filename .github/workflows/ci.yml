@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Ruby ${{ matrix.ruby }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ['3.1', '3.2', '3.3', '3.4']
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: false
+
+      - name: Install test dependencies
+        run: gem install rake minitest --no-document
+
+      - name: Check Ruby syntax
+        run: ruby -c lib/hybrid_load.rb && ruby -c lib/hybrid_load/*.rb && ruby -c test/*.rb
+
+      - name: Run test suite
+        run: rake test
+
+  package:
+    name: Build gem
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: false
+
+      - name: Install test dependencies
+        run: gem install rake minitest --no-document
+
+      - name: Build gem
+        run: gem build hybrid_load.gemspec
+
+      - name: Verify gem metadata
+        run: |
+          ruby -rrubygems/package -e '
+            spec = Gem::Package.new(Dir["hybrid_load-*.gem"].first).spec
+            abort "unexpected gem metadata" unless spec.name == "hybrid_load" && spec.version.to_s == "0.1.0"
+          '
+
+      - name: Upload gem artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybrid_load-gem
+          path: hybrid_load-*.gem

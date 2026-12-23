@@ -1,5 +1,7 @@
 # HybridLoad
 
+[![CI](https://github.com/himanshukale36/hybrid_load/actions/workflows/ci.yml/badge.svg)](https://github.com/himanshukale36/hybrid_load/actions/workflows/ci.yml)
+
 HybridLoad is a build-time, manifest-backed loader for large Ruby and Rails applications.
 
 It maps constants to their source files during deployment, installs Ruby autoloads without scanning directories at boot, preloads only selected boot-critical constants, and loads the rest on demand. Its Rails integration uses the hybrid boot strategy in production and development.
