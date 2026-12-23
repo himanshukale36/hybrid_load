@@ -156,7 +156,7 @@ These are isolated child-process loader timings, not whole Rails application tim
 - `lazy`: setup followed by first use; and
 - `selective_preload`: preload one boot-critical constant, then exercise the expected set.
 
-By default, each case runs 30 alternating-order samples and reports median, p95, minimum, and maximum for total, setup, and load time. Set `HYBRID_LOAD_BENCH_RAW=1` to also emit every sample. Treat the output as workload-specific measurements; it is not a production performance guarantee.
+By default, each case runs 30 alternating-order samples and reports median, p95, minimum, and maximum for total, manifest generation, setup, and load time, plus RSS, allocated objects, and GC counts. Set `HYBRID_LOAD_BENCH_RAW=1` to also emit every sample. The script does not claim PSS/USS or filesystem-cache independence. Treat the output as workload-specific measurements; it is not a production performance guarantee.
 
 The regression matrix contains 10 scenario tests and verifies constant resolution, ignored files, explicit namespaces, overlapping roots, hybrid preloading, and eager compatibility.
 

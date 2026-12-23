@@ -3,6 +3,7 @@
 require "fileutils"
 require "json"
 require "open3"
+require "etc"
 require "tmpdir"
 require_relative "../lib/hybrid_load"
 
@@ -24,6 +25,15 @@ CHILD = <<~'RUBY'
   kind = ENV.fetch("HYBRID_LOAD_BENCH_KIND")
 
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  rss_bytes = lambda do
+    pages = File.read("/proc/self/statm").split[1].to_i
+    pages * (Etc.sysconf(Etc::SC_PAGESIZE) || 4096)
+  rescue StandardError
+    0
+  end
+  before_rss = rss_bytes.call
+  before_allocations = GC.stat.fetch(:total_allocated_objects)
+  before_gc = GC.stat.fetch(:count)
   loader = if kind == "zeitwerk"
     require "zeitwerk"
     instance = Zeitwerk::Loader.new
@@ -66,7 +76,12 @@ CHILD = <<~'RUBY'
   puts JSON.generate(
     "total" => Process.clock_gettime(Process::CLOCK_MONOTONIC) - started,
     "setup" => setup_seconds,
-    "load" => load_seconds
+    "load" => load_seconds,
+    "manifest_generation" => Float(ENV.fetch("HYBRID_LOAD_BENCH_MANIFEST_SECONDS")),
+    "rss_bytes_before" => before_rss,
+    "rss_bytes_after" => rss_bytes.call,
+    "allocated_objects" => GC.stat.fetch(:total_allocated_objects) - before_allocations,
+    "gc_count" => GC.stat.fetch(:count) - before_gc
   )
 RUBY
 
@@ -107,13 +122,14 @@ def build_scenario(name, count, root)
   end
 end
 
-def run_case(kind, policy, roots, ignored, manifest, expected)
+def run_case(kind, policy, roots, ignored, manifest, expected, manifest_seconds)
   environment = {
     "HYBRID_LOAD_BENCH_KIND" => kind,
     "HYBRID_LOAD_BENCH_POLICY" => policy,
     "HYBRID_LOAD_BENCH_ROOTS" => roots.join(File::PATH_SEPARATOR),
     "HYBRID_LOAD_BENCH_EXPECTED" => JSON.generate(expected),
-    "HYBRID_LOAD_BENCH_MANIFEST" => manifest
+    "HYBRID_LOAD_BENCH_MANIFEST" => manifest,
+    "HYBRID_LOAD_BENCH_MANIFEST_SECONDS" => manifest_seconds.to_s
   }
   environment["HYBRID_LOAD_BENCH_IGNORE"] = ignored.first if ignored.any?
   load_path = File.expand_path("../lib", __dir__)
@@ -131,7 +147,7 @@ def percentile(values, fraction)
 end
 
 def summarize(results)
-  %w[total setup load].to_h do |metric|
+  %w[total setup load manifest_generation rss_bytes_before rss_bytes_after allocated_objects gc_count].to_h do |metric|
     values = results.map { |result| result.fetch(metric) }
     [metric, {
       "median" => percentile(values, 0.50),
@@ -150,13 +166,15 @@ Dir.mktmpdir("hybrid-load-benchmark") do |directory|
     root = File.join(directory, name)
     roots, ignored, expected = build_scenario(name, count, root)
     manifest_path = File.join(root, "manifest.json")
+    manifest_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     HybridLoad::Manifest.build(manifest_path, roots: roots, ignore: ignored)
+    manifest_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - manifest_started
 
     results = Hash.new { |hash, key| hash[key] = [] }
     samples.times do |sample|
       policies.rotate(sample % policies.length).each do |policy|
         ["zeitwerk", "hybrid_load"].rotate(sample % 2).each do |kind|
-          result = run_case(kind, policy, roots, ignored, manifest_path, expected)
+          result = run_case(kind, policy, roots, ignored, manifest_path, expected, manifest_seconds)
           results[[kind, policy]] << result
           if ENV["HYBRID_LOAD_BENCH_RAW"] == "1"
             puts [name, sample + 1, policy, kind, JSON.generate(result)].join("\t")

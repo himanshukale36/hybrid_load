@@ -250,6 +250,14 @@ module HybridLoad
       @manifest.unloadable_cpaths
     end
 
+    def __shadowed_file?(path)
+      @manifest.__shadowed_file?(path)
+    end
+
+    def __shadowed_files
+      @manifest.__shadowed_files
+    end
+
     def reload
       raise Manifest::Error, "manifest loader has not been set up" unless @setup
       raise Manifest::Error, "manifest loader reloading is not enabled" unless reloading_enabled?

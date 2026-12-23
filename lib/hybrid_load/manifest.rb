@@ -64,7 +64,7 @@ module HybridLoad
       @entries = Array(entries).map { |entry| normalize_entry(entry) }
       @digest = digest
       @fingerprint = fingerprint
-      @shadowed = shadowed || []
+      @shadowed = Array(shadowed).map { |path| resolve_path(path) }
       @owned_autoloads = []
       @owned_namespaces = []
       @on_load_callbacks = []
@@ -283,6 +283,14 @@ module HybridLoad
 
     def unloadable_cpaths
       @owned_autoloads.map { |entry| entry.fetch("constant") }
+    end
+
+    def __shadowed_file?(path)
+      @shadowed.include?(resolve_path(path))
+    end
+
+    def __shadowed_files
+      @shadowed.dup
     end
 
     def constant_path_for(namespace, name)

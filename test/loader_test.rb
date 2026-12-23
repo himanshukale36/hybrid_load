@@ -214,4 +214,35 @@ class HybridLoadLoaderTest < Minitest::Test
       assert_equal Array.new(16, 42), threads.map(&:value)
     end
   end
+
+  def test_recovers_from_a_failed_require
+    Dir.mktmpdir do |root|
+      path = File.join(root, "hybrid_load_failed.rb")
+      File.write(path, "raise 'temporary failure'\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.enable_reloading
+      loader.setup
+
+      assert_raises(RuntimeError) { HybridLoadFailed }
+      File.write(path, "class HybridLoadFailed; end\n")
+
+      loader.reload
+
+      assert_equal "HybridLoadFailed", HybridLoadFailed.name
+    end
+  end
+
+  def test_handles_circular_constant_references
+    Dir.mktmpdir do |root|
+      File.write("#{root}/hybrid_load_circular_a.rb", "class HybridLoadCircularA; HybridLoadCircularB; end\n")
+      File.write("#{root}/hybrid_load_circular_b.rb", "class HybridLoadCircularB; HybridLoadCircularA; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.setup
+      loader.eager_load
+
+      assert_equal "HybridLoadCircularA", HybridLoadCircularA.name
+      assert_equal "HybridLoadCircularB", HybridLoadCircularB.name
+    end
+  end
 end
