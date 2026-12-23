@@ -50,7 +50,8 @@ class HybridLoadCompatibilityTest < Minitest::Test
       loader = HybridLoad::Loader.new(manifest)
       loader.push_dir(File.join(root, "another_root"))
 
-      assert_raises(HybridLoad::Manifest::Error) { loader.setup }
+      error = assert_raises(HybridLoad::Manifest::Error) { loader.setup }
+      assert_includes error.message, "missing_from_manifest"
     end
   end
 

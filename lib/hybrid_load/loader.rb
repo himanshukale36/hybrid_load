@@ -3,32 +3,58 @@
 module HybridLoad
   module ConstMissingHook
     class << self
-      attr_accessor :manifest
+      def register(manifest)
+        manifests << manifest unless manifests.include?(manifest)
+      end
+
+      def unregister(manifest)
+        manifests.delete(manifest)
+      end
+
+      def each_manifest
+        manifests.reverse_each { |manifest| yield manifest }
+      end
+
+      def constant_added(namespace, name)
+        each_manifest { |manifest| manifest.constant_added(namespace, name) }
+      end
+
+      private
+        def manifests
+          @manifests ||= []
+        end
     end
 
     def const_missing(name)
-      manifest = HybridLoad::ConstMissingHook.manifest
-      cpath = manifest&.constant_path_for(self, name)
+      HybridLoad::ConstMissingHook.each_manifest do |manifest|
+        manifest.constant_candidates_for(self, name).each do |cpath|
+          next unless manifest.path_for(cpath) || manifest.namespace_path?(cpath)
 
-      if cpath && (path = manifest.path_for(cpath))
-        require path
-        return const_get(name, false) if const_defined?(name, false)
-      elsif cpath && manifest&.namespace_path?(cpath)
-        namespace = const_set(name, Module.new)
-        return namespace
-      elsif cpath && self != Object && (path = manifest.path_for(name.to_s))
-        require path
-        return Object.const_get(name, false) if Object.const_defined?(name, false)
+          if (path = manifest.path_for(cpath))
+            require path
+            value = manifest.load_constant(cpath)
+            manifest.notify_loaded(cpath, value)
+            return value
+          elsif manifest.namespace_path?(cpath)
+            return manifest.materialize_namespace(cpath)
+          end
+        end
       end
 
       super
     end
+
+    private
+      def const_added(name)
+        super
+        HybridLoad::ConstMissingHook.constant_added(self, name)
+      end
   end
 
   Module.prepend(ConstMissingHook) unless Module.ancestors.include?(ConstMissingHook)
 
   class Loader
-    attr_reader :manifest
+    attr_reader :manifest, :root_mismatch
 
     def self.load(path)
       new(Manifest.load(path))
@@ -39,20 +65,35 @@ module HybridLoad
       @dirs = manifest.roots.dup
       @eager_load_exclusions = []
       @ignored_paths = []
+      @load_callbacks = []
+      @unload_callbacks = []
+      @diagnostics = []
       @setup = false
     end
 
-    def dirs
-      @dirs.dup
+    def dirs(ignored: false)
+      return @dirs.dup if ignored
+
+      @dirs.reject do |directory|
+        @manifest.ignored_paths.any? do |ignored_path|
+          directory == ignored_path || directory.start_with?("#{ignored_path}#{File::SEPARATOR}")
+        end
+      end
     end
 
-    def push_dir(path, **)
+    def push_dir(path, namespace: Object, **)
+      unless namespace == Object
+        raise Manifest::UnsupportedLayout, "custom root namespaces are not supported by HybridLoad"
+      end
+
       path = File.expand_path(path.to_s)
       @dirs << path unless @dirs.include?(path)
+      self
     end
 
     def do_not_eager_load(path)
       @eager_load_exclusions << File.expand_path(path.to_s)
+      self
     end
 
     def inflector
@@ -64,12 +105,28 @@ module HybridLoad
     end
 
     def setup
-      unless @dirs.sort == @manifest.roots.sort
-        raise Manifest::Error, "manifest roots do not match configured autoload roots"
+      if @manifest.digest
+        @manifest.validate!
+        diagnose(:validate, entries: @manifest.entries.length)
+      end
+      configured = @dirs.sort
+      manifest_roots = @manifest.roots.sort
+      @root_mismatch = {
+        configured: configured,
+        manifest: manifest_roots,
+        missing_from_manifest: configured - manifest_roots,
+        missing_from_configuration: manifest_roots - configured,
+      }
+      unless configured == manifest_roots
+        raise Manifest::Error, "manifest roots do not match configured autoload roots: #{@root_mismatch.inspect}"
       end
 
-      HybridLoad::ConstMissingHook.manifest = @manifest
+      @load_callbacks.each { |cpath, callback| @manifest.on_load(cpath, &callback) }
+      @unload_callbacks.each { |cpath, callback| @manifest.on_unload(cpath, &callback) }
+      install_diagnostics
       @manifest.install(exclude_roots: fallback_excluded_roots)
+      HybridLoad::ConstMissingHook.register(@manifest)
+      diagnose(:setup, roots: configured, entries: @manifest.entries.length)
       @setup = true
       self
     end
@@ -78,6 +135,39 @@ module HybridLoad
       raise Manifest::Error, "manifest loader has not been set up" unless @setup
 
       @manifest.eager_load(exclude_roots: @eager_load_exclusions)
+      diagnose(:eager_load, entries: @manifest.entries.length)
+      self
+    end
+
+    def eager_load_dir(path)
+      raise Manifest::Error, "manifest loader has not been set up" unless @setup
+
+      directory = File.expand_path(path.to_s)
+      raise Manifest::Error, "#{directory} is not a directory" unless File.directory?(directory)
+      entries = @manifest.entries.select { |entry| entry.fetch("path").start_with?("#{directory}#{File::SEPARATOR}") }
+      raise Manifest::Error, "I do not manage #{directory}" if entries.empty?
+
+      entries.each { |entry| @manifest.load_constant(entry.fetch("constant")) }
+      self
+    end
+
+    def eager_load_namespace(namespace)
+      raise Manifest::Error, "manifest loader has not been set up" unless @setup
+      unless namespace.is_a?(Module)
+        raise Manifest::Error, "#{namespace.inspect} is not a class or module object"
+      end
+
+      return eager_load if namespace.equal?(Object)
+
+      cpath = namespace.name
+      return self unless cpath && !cpath.empty?
+
+      @manifest.entries.each do |entry|
+        constant = entry.fetch("constant")
+        next unless constant == cpath || constant.start_with?("#{cpath}::")
+
+        @manifest.load_constant(constant)
+      end
       self
     end
 
@@ -85,6 +175,7 @@ module HybridLoad
       raise Manifest::Error, "manifest loader has not been set up" unless @setup
 
       @manifest.preload(constants, exclude_roots: @eager_load_exclusions)
+      diagnose(:preload, constants: Array(constants).map(&:to_s))
       self
     end
 
@@ -109,61 +200,111 @@ module HybridLoad
     end
 
     def logger=(_logger)
+      @logger = _logger
       self
     end
 
     def log!
+      @logging = true
       self
     end
 
-    def tag=(_tag)
+    def tag=(tag)
+      @tag = tag
       self
     end
 
-    def on_load(&_callback)
-      # Rails registers a descendant-tracking callback here when reloading is
-      # enabled. HybridLoad unloads managed constants from the manifest on
-      # reload, so the callback is not needed for lifecycle correctness.
+    def collapse(*)
+      raise Manifest::UnsupportedLayout, "collapsed directories are not supported by HybridLoad"
+    end
+
+    def diagnostics
+      @diagnostics.map(&:dup)
+    end
+
+    def on_load(cpath = :ANY, &callback)
+      @load_callbacks << [cpath, callback] if callback
+      @manifest.on_load(cpath, &callback) if @setup && callback
       self
     end
 
-    def on_unload(&_callback)
-      # Rails also registers an unload callback for Zeitwerk's lifecycle. The
-      # manifest reload path removes managed constants directly.
+    def on_unload(cpath = :ANY, &callback)
+      @unload_callbacks << [cpath, callback] if callback
+      @manifest.on_unload(cpath, &callback) if @setup && callback
       self
+    end
+
+    def all_expected_cpaths
+      @manifest.all_expected_cpaths
+    end
+
+    def cpath_expected_at(path)
+      @manifest.cpath_expected_at(path)
+    end
+
+    def unloadable_cpath?(cpath)
+      @manifest.unloadable_cpath?(cpath)
+    end
+
+    def unloadable_cpaths
+      @manifest.unloadable_cpaths
     end
 
     def reload
       raise Manifest::Error, "manifest loader has not been set up" unless @setup
       raise Manifest::Error, "manifest loader reloading is not enabled" unless reloading_enabled?
 
-      unload_managed_constants
-      @manifest = Manifest.new(
+      replacement = Manifest.new(
         roots: @manifest.roots,
         inflector: @inflector,
         ignore: @manifest.ignored_paths
       ).build
+      HybridLoad::ConstMissingHook.unregister(@manifest)
+      unload_managed_constants
+      @manifest = replacement
       @setup = false
       setup
       self
     end
 
+    def unload
+      raise Manifest::Error, "manifest loader has not been set up" unless @setup
+
+      unload_managed_constants
+      @setup = false
+      HybridLoad::ConstMissingHook.unregister(@manifest)
+      diagnose(:unload, entries: @manifest.entries.length)
+      self
+    end
+
+    def unregister
+      HybridLoad::ConstMissingHook.unregister(@manifest)
+      self
+    end
+
     private
       def unload_managed_constants
-        entries = @manifest.entries
-        paths = entries.map { |entry| File.expand_path(entry.fetch("path")) }.to_set
-
-        entries.sort_by { |entry| -entry.fetch("constant").count("::") }.each do |entry|
+        @manifest.owned_autoloads.sort_by { |entry| -entry.fetch("constant").count("::") }.each do |entry|
+          notify_unload(entry.fetch("constant"), entry.fetch("path"))
           remove_managed_constant(entry.fetch("constant"), entry.fetch("path"))
         end
 
-        namespace_paths(entries).sort_by { |path| -path.count("::") }.each do |cpath|
-          remove_synthetic_namespace(cpath)
+        @manifest.owned_namespaces.sort_by { |entry| -entry.fetch("constant").count("::") }.each do |entry|
+          remove_synthetic_namespace(entry)
         end
 
+        paths = @manifest.owned_autoloads.map { |entry| File.expand_path(entry.fetch("path")) }.to_set
         $LOADED_FEATURES.delete_if do |feature|
           paths.include?(File.expand_path(feature))
         end
+      end
+
+      def notify_unload(cpath, path)
+        parent, name = resolve_parent_without_loading(cpath)
+        return unless parent && parent.const_defined?(name, false)
+        return if parent.autoload?(name)
+
+        @manifest.notify_unloaded(cpath, parent.const_get(name, false))
       end
 
       def remove_managed_constant(cpath, path)
@@ -171,6 +312,8 @@ module HybridLoad
         return unless parent
 
         if (autoload_path = parent.autoload?(name))
+          return unless File.expand_path(autoload_path) == File.expand_path(path)
+
           parent.send(:remove_const, name)
         elsif parent.const_defined?(name, false)
           source = parent.const_source_location(name, false)&.first
@@ -180,11 +323,16 @@ module HybridLoad
         end
       end
 
-      def remove_synthetic_namespace(cpath)
-        parent, name = resolve_parent_without_loading(cpath)
-        return unless parent && parent.const_defined?(name, false)
+      def remove_synthetic_namespace(entry)
+        parent = entry.fetch("parent")
+        name = entry.fetch("name")
+        value = entry.fetch("value")
+        return unless parent.const_defined?(name, false)
         return if parent.autoload?(name)
         return if parent.const_source_location(name, false)
+        current = parent.const_get(name, false)
+        return unless current.equal?(value)
+        return unless current.constants(false).empty?
 
         parent.send(:remove_const, name)
       end
@@ -205,16 +353,23 @@ module HybridLoad
         [parent, name]
       end
 
-      def namespace_paths(entries)
-        entries.each_with_object(Set.new) do |entry, paths|
-          parts = entry.fetch("constant").split("::")
-          parts.pop
-          parts.each_index { |index| paths << parts.first(index + 1).join("::") }
-        end
-      end
-
       def fallback_excluded_roots
         []
+      end
+
+      def install_diagnostics
+        return if @diagnostic_manifest.equal?(@manifest)
+
+        @manifest.on_load do |cpath, _value, path|
+          diagnose(:load, constant: cpath, path: path)
+        end
+        @diagnostic_manifest = @manifest
+      end
+
+      def diagnose(event, details = {})
+        record = { event: event, tag: @tag, at: Process.clock_gettime(Process::CLOCK_MONOTONIC) }.merge(details)
+        @diagnostics << record
+        @logger&.debug("HybridLoad #{record.inspect}") if @logging && @logger.respond_to?(:debug)
       end
   end
 end

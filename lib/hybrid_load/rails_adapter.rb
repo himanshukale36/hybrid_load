@@ -21,7 +21,11 @@ module HybridLoad
       end
 
       path = File.expand_path(manifest.to_s)
-      return true if @installed
+      if @installed
+        return true if @manifest_path == path
+
+        raise HybridLoad::Manifest::Error, "HybridLoad is already enabled with #{@manifest_path}"
+      end
 
       loader_path = path
       patch = Module.new do
@@ -37,6 +41,8 @@ module HybridLoad
 
       Rails::Autoloaders.prepend(patch)
       @installed = true
+      @manifest_path = path
+      true
     end
   end
 end

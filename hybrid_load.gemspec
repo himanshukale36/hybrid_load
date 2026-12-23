@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
+require_relative "lib/hybrid_load"
+
 Gem::Specification.new do |spec|
   spec.name = "hybrid_load"
-  spec.version = "0.1.0"
+  spec.version = HybridLoad::VERSION
   spec.summary = "Hybrid manifest-backed loading for large Rails applications"
   spec.description = "Maps application constants at build time, preloads selected boot-critical files, and loads the rest on demand."
   spec.authors = ["HybridLoad contributors"]

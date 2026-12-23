@@ -11,13 +11,26 @@ when "build"
   roots = ENV.fetch("HYBRID_LOAD_ROOTS", "").split(File::PATH_SEPARATOR).reject(&:empty?)
   abort "Set HYBRID_LOAD_ROOTS to one or more autoload roots" if roots.empty?
 
-  HybridLoad::Manifest.build(output, roots: roots)
+  inflections = ENV.fetch("HYBRID_LOAD_INFLECTIONS", "").split(",").filter_map do |mapping|
+    basename, constant = mapping.split("=", 2).map(&:strip)
+    next if basename.to_s.empty? || constant.to_s.empty?
+
+    [basename, constant]
+  end.to_h
+  inflector = if inflections.empty?
+    nil
+  else
+    ->(basename, _path) { inflections.fetch(basename, basename.split("_").map(&:capitalize).join) }
+  end
+
+  HybridLoad::Manifest.build(output, roots: roots, inflector: inflector)
   puts "Built #{HybridLoad::Manifest.load(output).entries.length} entries at #{output}"
 else
   warn <<~USAGE
     Usage: hybrid_load build PATH
 
     HYBRID_LOAD_ROOTS=/app/app/models:/app/app/services hybrid_load build tmp/cache/rails/autoload_manifest.json
+    HYBRID_LOAD_INFLECTIONS=html_parser=HTMLParser hybrid_load build tmp/cache/rails/autoload_manifest.json
   USAGE
   exit 1
 end

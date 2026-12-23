@@ -20,7 +20,7 @@ CHILD = <<~'RUBY'
 
   roots = ENV.fetch("HYBRID_LOAD_BENCH_ROOTS").split(File::PATH_SEPARATOR)
   expected = JSON.parse(ENV.fetch("HYBRID_LOAD_BENCH_EXPECTED"))
-  eager = ENV.fetch("HYBRID_LOAD_BENCH_EAGER") == "1"
+  policy = ENV.fetch("HYBRID_LOAD_BENCH_POLICY")
   kind = ENV.fetch("HYBRID_LOAD_BENCH_KIND")
 
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -41,9 +41,22 @@ CHILD = <<~'RUBY'
   setup_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - setup_started
 
   load_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  if eager
+  selected = expected.first(1)
+  if policy == "full_eager"
     loader.eager_load
+  elsif policy == "selective_preload"
+    if kind == "hybrid_load"
+      loader.preload(selected)
+    else
+      selected.each { |cpath| cpath.split("::").inject(Object) { |parent, name| parent.const_get(name, false) } }
+    end
+  elsif policy == "lazy"
+    # The first-use phase is measured below, after setup.
   else
+    abort "unknown policy: #{policy}"
+  end
+
+  if policy != "full_eager" || ENV.fetch("HYBRID_LOAD_BENCH_VERIFY", "1") == "1"
     expected.each do |cpath|
       cpath.split("::").inject(Object) { |parent, name| parent.const_get(name, false) }
     end
@@ -94,10 +107,10 @@ def build_scenario(name, count, root)
   end
 end
 
-def run_case(kind, eager, roots, ignored, manifest, expected)
+def run_case(kind, policy, roots, ignored, manifest, expected)
   environment = {
     "HYBRID_LOAD_BENCH_KIND" => kind,
-    "HYBRID_LOAD_BENCH_EAGER" => eager ? "1" : "0",
+    "HYBRID_LOAD_BENCH_POLICY" => policy,
     "HYBRID_LOAD_BENCH_ROOTS" => roots.join(File::PATH_SEPARATOR),
     "HYBRID_LOAD_BENCH_EXPECTED" => JSON.generate(expected),
     "HYBRID_LOAD_BENCH_MANIFEST" => manifest
@@ -110,6 +123,28 @@ def run_case(kind, eager, roots, ignored, manifest, expected)
   JSON.parse(stdout)
 end
 
+def percentile(values, fraction)
+  sorted = values.sort
+  return 0.0 if sorted.empty?
+
+  sorted[[((sorted.length - 1) * fraction).ceil, sorted.length - 1].min]
+end
+
+def summarize(results)
+  %w[total setup load].to_h do |metric|
+    values = results.map { |result| result.fetch(metric) }
+    [metric, {
+      "median" => percentile(values, 0.50),
+      "p95" => percentile(values, 0.95),
+      "min" => values.min,
+      "max" => values.max
+    }]
+  end
+end
+
+samples = Integer(ENV.fetch("HYBRID_LOAD_BENCH_SAMPLES", "30"))
+policies = %w[full_eager lazy selective_preload]
+
 Dir.mktmpdir("hybrid-load-benchmark") do |directory|
   SCENARIOS.each do |name, count|
     root = File.join(directory, name)
@@ -117,12 +152,21 @@ Dir.mktmpdir("hybrid-load-benchmark") do |directory|
     manifest_path = File.join(root, "manifest.json")
     HybridLoad::Manifest.build(manifest_path, roots: roots, ignore: ignored)
 
-    [true, false].each do |eager|
-      ["zeitwerk", "hybrid_load"].each do |kind|
-        result = run_case(kind, eager, roots, ignored, manifest_path, expected)
-        mode = eager ? "eager" : "lazy-first-use"
-        puts [name, mode, kind, JSON.generate(result)].join("\t")
+    results = Hash.new { |hash, key| hash[key] = [] }
+    samples.times do |sample|
+      policies.rotate(sample % policies.length).each do |policy|
+        ["zeitwerk", "hybrid_load"].rotate(sample % 2).each do |kind|
+          result = run_case(kind, policy, roots, ignored, manifest_path, expected)
+          results[[kind, policy]] << result
+          if ENV["HYBRID_LOAD_BENCH_RAW"] == "1"
+            puts [name, sample + 1, policy, kind, JSON.generate(result)].join("\t")
+          end
+        end
       end
+    end
+
+    results.each do |(kind, policy), values|
+      puts [name, samples, policy, kind, JSON.generate(summarize(values))].join("\t")
     end
   end
 end
