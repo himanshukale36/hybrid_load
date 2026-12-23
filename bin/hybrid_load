@@ -1,0 +1,23 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "../lib/hybrid_load"
+
+command = ARGV.shift
+
+case command
+when "build"
+  output = ARGV.shift || "tmp/cache/rails/autoload_manifest.json"
+  roots = ENV.fetch("HYBRID_LOAD_ROOTS", "").split(File::PATH_SEPARATOR).reject(&:empty?)
+  abort "Set HYBRID_LOAD_ROOTS to one or more autoload roots" if roots.empty?
+
+  HybridLoad::Manifest.build(output, roots: roots)
+  puts "Built #{HybridLoad::Manifest.load(output).entries.length} entries at #{output}"
+else
+  warn <<~USAGE
+    Usage: hybrid_load build PATH
+
+    HYBRID_LOAD_ROOTS=/app/app/models:/app/app/services hybrid_load build tmp/cache/rails/autoload_manifest.json
+  USAGE
+  exit 1
+end
