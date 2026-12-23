@@ -29,7 +29,7 @@ jobs:
           bundler-cache: false
 
       - name: Install test dependencies
-        run: gem install rake minitest --no-document
+        run: gem install rake minitest zeitwerk --no-document
 
       - name: Check Ruby syntax
         run: ruby -c lib/hybrid_load.rb && ruby -c lib/hybrid_load/*.rb && ruby -c test/*.rb
@@ -53,7 +53,7 @@ jobs:
           bundler-cache: false
 
       - name: Install test dependencies
-        run: gem install rake minitest --no-document
+        run: gem install rake minitest zeitwerk --no-document
 
       - name: Build gem
         run: gem build hybrid_load.gemspec
