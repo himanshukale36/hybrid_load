@@ -3,12 +3,15 @@
 require "digest"
 require "fileutils"
 require "json"
+require "pathname"
 require "set"
 require "tempfile"
 
 module HybridLoad
   class Manifest
-    VERSION = 1
+    VERSION = 2
+    LEGACY_VERSION = 1
+    SUPPORTED_VERSIONS = [LEGACY_VERSION, VERSION].freeze
     SCHEMA = "hybrid_load_manifest"
     CONSTANT_NAME_PATTERN = /\A\p{Lu}[\p{L}\p{M}\p{N}_]*\z/u
 
@@ -20,7 +23,11 @@ module HybridLoad
       :shadowed, :fingerprint
 
     def self.build(path, roots:, inflector: nil, ignore: [])
-      manifest = new(roots: roots, inflector: inflector, ignore: ignore)
+      manifest = new(
+        roots: roots,
+        inflector: inflector,
+        ignore: ignore,
+      )
       manifest.build
       manifest.write(path)
       manifest
@@ -32,7 +39,7 @@ module HybridLoad
       unless payload.is_a?(Hash)
         raise Error, "invalid autoload manifest #{path}: expected an object"
       end
-      unless payload["version"] == VERSION
+      unless SUPPORTED_VERSIONS.include?(payload["version"])
         raise Error, "unsupported autoload manifest version: #{payload["version"].inspect}"
       end
       unless payload["schema"].nil? || payload["schema"] == SCHEMA
@@ -46,6 +53,7 @@ module HybridLoad
         ignore: payload.fetch("ignore", []),
         shadowed: payload.fetch("shadowed", []),
         fingerprint: payload["fingerprint"],
+        version: payload.fetch("version"),
         base_dir: File.dirname(manifest_path)
       )
       manifest.validate!
@@ -55,8 +63,9 @@ module HybridLoad
     end
 
     def initialize(roots:, inflector: nil, ignore: [], entries: nil, digest: nil, shadowed: nil,
-      fingerprint: nil, base_dir: Dir.pwd)
+      fingerprint: nil, version: VERSION, base_dir: Dir.pwd)
       @base_dir = File.expand_path(base_dir.to_s)
+      @version = version
       @roots = roots.map { |root| resolve_path(root) }.uniq
       @root_set = @roots.to_set
       @inflector = inflector || ->(basename, _path) { basename.split("_").map(&:capitalize).join }
@@ -68,10 +77,14 @@ module HybridLoad
       @shadowed = Array(shadowed).map { |path| resolve_path(path) }
       @owned_autoloads = []
       @owned_namespaces = []
+      @owned_paths = Set.new
       @on_load_callbacks = []
       @on_unload_callbacks = []
       @notified_constants = Set.new
+      @state_mutex = Mutex.new
       @installed = false
+      @root_namespaces = {}
+      @collapsed_paths = []
       index_entries!
     end
 
@@ -94,19 +107,22 @@ module HybridLoad
 
     def write(path)
       raise Error, "manifest has not been built" unless @digest
-      validate!
 
       path = File.expand_path(path.to_s)
+      @base_dir = File.dirname(path)
+      @version = VERSION
+      refresh_digest
+      validate!
       FileUtils.mkdir_p(File.dirname(path))
       payload = JSON.pretty_generate(
         "schema" => SCHEMA,
-        "version" => VERSION,
-        "roots" => @roots,
-        "ignore" => @ignore,
-        "shadowed" => @shadowed,
+        "version" => @version,
+        "roots" => serialized_paths(@roots),
+        "ignore" => serialized_paths(@ignore),
+        "shadowed" => serialized_paths(@shadowed),
         "digest" => @digest,
         "fingerprint" => @fingerprint,
-        "entries" => @entries
+        "entries" => serialized_entries
       )
       temporary = Tempfile.new([File.basename(path), ".tmp"], File.dirname(path))
       temporary.binmode
@@ -138,14 +154,80 @@ module HybridLoad
       self
     end
 
+    def namespace_root!(path, namespace)
+      root = resolve_path(path)
+      prefix = namespace.name.to_s
+      raise Error, "autoload root namespace must have a name" if prefix.empty?
+      return self unless @roots.include?(root)
+      if (existing = @root_namespaces[root])
+        raise Error, "autoload root #{root} is already namespaced as #{existing}" unless existing == prefix
+        return self
+      end
+
+      @root_namespaces[root] = prefix
+      @entries.each do |entry|
+        next unless entry["root"] == root
+
+        entry["constant"] = "#{prefix}::#{entry.fetch("constant")}"
+      end
+
+      index_entries!
+      refresh_digest
+      self
+    end
+
+    def collapse(paths)
+      collapsed_paths = Array(paths).map { |path| resolve_path(path) }.uniq
+      @collapsed_paths |= collapsed_paths
+      changed = false
+
+      @entries.each do |entry|
+        root = entry["root"] || @roots.find { |candidate| entry.fetch("path").start_with?("#{candidate}#{File::SEPARATOR}") }
+        next unless root
+
+        relative_directory = Pathname.new(File.dirname(entry.fetch("path"))).relative_path_from(Pathname.new(root)).to_s
+        directory_parts = relative_directory == "." ? [] : relative_directory.split(File::SEPARATOR)
+        next if directory_parts.empty?
+
+        matching = collapsed_paths.filter do |collapsed_path|
+          next unless collapsed_path == root || collapsed_path.start_with?("#{root}#{File::SEPARATOR}")
+          next unless entry.fetch("path").start_with?("#{collapsed_path}#{File::SEPARATOR}")
+
+          collapsed_relative = Pathname.new(collapsed_path).relative_path_from(Pathname.new(root)).to_s
+          collapsed_parts = collapsed_relative == "." ? [] : collapsed_relative.split(File::SEPARATOR)
+          !collapsed_parts.empty? && collapsed_parts.length <= directory_parts.length
+        end
+        next if matching.empty?
+
+        namespace_parts = @root_namespaces.fetch(root, "").split("::").reject(&:empty?)
+        remove_count = matching.map do |collapsed_path|
+          relative = Pathname.new(collapsed_path).relative_path_from(Pathname.new(root)).to_s
+          relative == "." ? 0 : relative.split(File::SEPARATOR).length
+        end.max
+        constant_parts = entry.fetch("constant").split("::")
+        index = namespace_parts.length
+        next if index + remove_count > constant_parts.length - 1
+
+        constant_parts.slice!(index, remove_count)
+        entry["constant"] = constant_parts.join("::")
+        changed = true
+      end
+
+      return self unless changed
+
+      index_entries!
+      refresh_digest
+      self
+    end
+
     def validate!
       unless @digest.is_a?(String) && @digest.match?(/\A[0-9a-f]{64}\z/)
         raise Error, "invalid autoload manifest digest"
       end
-      unless @digest == digest_for(@entries)
+      unless [digest_for(@entries), legacy_digest_for(@entries)].include?(@digest)
         raise Error, "autoload manifest digest does not match entries"
       end
-      if @fingerprint && @fingerprint != fingerprint_for
+      if @fingerprint && ![fingerprint_for, legacy_fingerprint_for].include?(@fingerprint)
         raise Error, "autoload manifest fingerprint does not match configuration"
       end
 
@@ -164,7 +246,7 @@ module HybridLoad
     end
 
     def install(exclude_roots: [])
-      entries = @entries.reject { |entry| excluded_root?(entry, exclude_roots) }
+      entries = @entries.reject { |entry| excluded_path?(entry, exclude_roots) }
       if @installed
         return self if @active_entries == entries
 
@@ -174,6 +256,7 @@ module HybridLoad
       @active_entries = entries
       @owned_autoloads = []
       @owned_namespaces = []
+      @owned_paths = Set.new
       index_entries!
       HybridLoad::ConstMissingHook.register(self) if defined?(HybridLoad::ConstMissingHook)
       entries.sort_by { |entry| [entry.fetch("constant").count("::"), entry.fetch("constant")] }.each do |entry|
@@ -185,11 +268,14 @@ module HybridLoad
     end
 
     def reset_runtime_state
-      @owned_autoloads = []
-      @owned_namespaces = []
-      @on_load_callbacks = []
-      @on_unload_callbacks = []
-      @notified_constants = Set.new
+      @state_mutex.synchronize do
+        @owned_autoloads = []
+        @owned_paths = Set.new
+        @owned_namespaces = []
+        @on_load_callbacks = []
+        @on_unload_callbacks = []
+        @notified_constants = Set.new
+      end
       @active_entries = nil
       @installed = false
       index_entries!
@@ -197,7 +283,7 @@ module HybridLoad
     end
 
     def eager_load(exclude_roots: [])
-      @entries.reject { |entry| excluded_root?(entry, exclude_roots) }.each do |entry|
+      @entries.reject { |entry| excluded_path?(entry, exclude_roots) }.each do |entry|
         load_constant(entry.fetch("constant"))
       end
       self
@@ -208,7 +294,7 @@ module HybridLoad
       requested.each do |cpath|
         entry = @entries_by_constant[cpath]
         raise Error, "constant is not present in the manifest: #{cpath}" unless entry
-        raise Error, "constant belongs to an excluded root: #{cpath}" if excluded_root?(entry, exclude_roots)
+        raise Error, "constant belongs to an excluded root: #{cpath}" if excluded_path?(entry, exclude_roots)
 
         load_constant(cpath)
       end
@@ -221,21 +307,29 @@ module HybridLoad
     end
 
     def managed_path?(path)
+      @entries_by_path.key?(File.expand_path(path.to_s))
+    end
+
+    def owns_path?(path)
       expanded = File.expand_path(path.to_s)
-      @entries.any? { |entry| entry.fetch("path") == expanded }
+      @state_mutex.synchronize { @owned_paths.include?(expanded) }
     end
 
     def record_fallback_load(cpath)
       path = path_for(cpath)
       return unless path
-      return if @owned_autoloads.any? { |entry| entry.fetch("constant") == cpath }
 
-      @owned_autoloads << { "constant" => cpath, "path" => path }
+      @state_mutex.synchronize do
+        return if @owned_autoloads.any? { |entry| entry.fetch("constant") == cpath }
+
+        @owned_autoloads << { "constant" => cpath, "path" => path }
+        @owned_paths << path
+      end
     end
 
     def notify_loaded_path(path, fallback: false)
       expanded = File.expand_path(path.to_s)
-      entry = @entries.find { |candidate| candidate.fetch("path") == expanded }
+      entry = @entries_by_path[expanded]
       return unless entry
 
       cpath = entry.fetch("constant")
@@ -246,15 +340,18 @@ module HybridLoad
     end
 
     def notify_loaded(cpath, value)
-      return unless @owned_autoloads.any? { |entry| entry.fetch("constant") == cpath }
-
       path = path_for(cpath)
-      return if @notified_constants.include?(cpath)
+      callbacks = @state_mutex.synchronize do
+        next [] unless @owned_autoloads.any? { |entry| entry.fetch("constant") == cpath }
+        next [] if @notified_constants.include?(cpath)
 
-      @notified_constants << cpath
-      @on_load_callbacks.each do |registered_cpath, callback|
-        next unless registered_cpath == :ANY || registered_cpath.to_s == cpath
+        @notified_constants << cpath
+        @on_load_callbacks.select do |registered_cpath, _callback|
+          registered_cpath == :ANY || registered_cpath.to_s == cpath
+        end
+      end
 
+      callbacks.each do |registered_cpath, callback|
         if registered_cpath == :ANY
           callback.call(cpath, value, path)
         else
@@ -265,9 +362,12 @@ module HybridLoad
 
     def notify_unloaded(cpath, value)
       path = path_for(cpath)
-      @on_unload_callbacks.each do |registered_cpath, callback|
-        next unless registered_cpath == :ANY || registered_cpath.to_s == cpath
-
+      callbacks = @state_mutex.synchronize do
+        @on_unload_callbacks.select do |registered_cpath, _callback|
+          registered_cpath == :ANY || registered_cpath.to_s == cpath
+        end
+      end
+      callbacks.each do |registered_cpath, callback|
         if registered_cpath == :ANY
           callback.call(cpath, value, path)
         else
@@ -293,17 +393,17 @@ module HybridLoad
     end
 
     def on_load(cpath = :ANY, &callback)
-      @on_load_callbacks << [cpath, callback] if callback
+      @state_mutex.synchronize { @on_load_callbacks << [cpath, callback] if callback }
       self
     end
 
     def on_unload(cpath = :ANY, &callback)
-      @on_unload_callbacks << [cpath, callback] if callback
+      @state_mutex.synchronize { @on_unload_callbacks << [cpath, callback] if callback }
       self
     end
 
     def all_expected_cpaths
-      result = @roots.to_h { |root| [root, "Object"] }
+      result = @roots.to_h { |root| [root, root_namespace_cpath(root)] }
 
       @entries.each do |entry|
         path = entry.fetch("path")
@@ -318,9 +418,8 @@ module HybridLoad
         relative_directory = directory.delete_prefix("#{root}#{File::SEPARATOR}")
 
         parts = relative_directory.split(File::SEPARATOR)
-        namespace_parts = constant.split("::")[0, parts.length]
         parts.each_index do |index|
-          result[File.join(root, *parts[0..index])] = namespace_parts[0..index].join("::")
+          result[File.join(root, *parts[0..index])] = directory_cpath_for(root, parts[0..index], constant)
         end
       end
 
@@ -367,7 +466,7 @@ module HybridLoad
       return [name.to_s] unless prefix && !prefix.empty?
 
       parts = prefix.split("::")
-      (parts.length).downto(1).map { |index| (parts[0, index] + [name.to_s]).join("::") } + [name.to_s]
+      (parts.length).downto(1).map { |index| (parts[0, index] + [name.to_s]).join("::") }
     end
 
     def materialize_namespace(cpath)
@@ -445,12 +544,31 @@ module HybridLoad
       end
 
     def digest_for(entries)
+      Digest::SHA256.hexdigest(JSON.generate(entries.map do |entry|
+        entry.merge(
+          "path" => serialized_path(entry.fetch("path")),
+          "root" => entry["root"] && serialized_path(entry.fetch("root"))
+        )
+      end))
+    end
+
+    def legacy_digest_for(entries)
       Digest::SHA256.hexdigest(JSON.generate(entries))
     end
 
     def fingerprint_for
       Digest::SHA256.hexdigest(JSON.generate(
-        "version" => VERSION,
+        "version" => @version,
+        "roots" => serialized_paths(@roots),
+        "ignore" => serialized_paths(@ignore),
+        "shadowed" => serialized_paths(@shadowed),
+        "entries" => serialized_entries
+      ))
+    end
+
+    def legacy_fingerprint_for
+      Digest::SHA256.hexdigest(JSON.generate(
+        "version" => LEGACY_VERSION,
         "roots" => @roots,
         "ignore" => @ignore,
         "shadowed" => @shadowed,
@@ -497,9 +615,51 @@ module HybridLoad
       end
     end
 
+    def serialized_path(path)
+      Pathname.new(path).relative_path_from(Pathname.new(@base_dir)).to_s
+    end
+
+    def serialized_entries
+      @entries.map do |entry|
+        entry.merge(
+          "path" => serialized_path(entry.fetch("path")),
+          "root" => entry["root"] && serialized_path(entry.fetch("root"))
+        )
+      end
+    end
+
+    def serialized_paths(paths)
+      paths.map { |path| serialized_path(path) }
+    end
+
+    def root_namespace_cpath(root)
+      prefix = @root_namespaces.fetch(root, "")
+      prefix.empty? ? "Object" : prefix
+    end
+
+    def directory_cpath_for(root, relative_parts, constant)
+      prefix = @root_namespaces.fetch(root, "").split("::").reject(&:empty?)
+      collapsed_depth = collapsed_depth_for(root, relative_parts)
+      count = prefix.length + relative_parts.length - collapsed_depth
+      return root_namespace_cpath(root) if count <= prefix.length
+
+      constant.split("::")[0, count].join("::")
+    end
+
+    def collapsed_depth_for(root, relative_parts)
+      directory = File.join(root, *relative_parts)
+      @collapsed_paths.filter_map do |collapsed|
+        next unless directory == collapsed || directory.start_with?("#{collapsed}#{File::SEPARATOR}")
+
+        relative = Pathname.new(collapsed).relative_path_from(Pathname.new(root)).to_s
+        relative == "." ? 0 : relative.split(File::SEPARATOR).length
+      end.max.to_i
+    end
+
       def index_entries!
         entries = Array(@active_entries || @entries)
         @entries_by_constant = entries.to_h { |entry| [entry.fetch("constant"), entry] }
+        @entries_by_path = entries.to_h { |entry| [entry.fetch("path"), entry] }
         @constant_parts = entries.to_h { |entry| [entry.fetch("constant"), entry.fetch("constant").split("::")] }
         @namespace_cache = {}
         @namespace_directories = {}
@@ -575,10 +735,11 @@ module HybridLoad
         @ignore.any? { |ignored| path == ignored || path.start_with?("#{ignored}#{File::SEPARATOR}") }
       end
 
-      def excluded_root?(entry, roots)
-        roots.any? do |root|
-          entry_root = entry["root"] || @roots.find { |candidate| entry.fetch("path").start_with?("#{candidate}#{File::SEPARATOR}") }
-          entry_root == root
+      def excluded_path?(entry, paths)
+        entry_path = entry.fetch("path")
+        paths.any? do |root|
+          expanded = File.expand_path(root.to_s)
+          entry_path == expanded || entry_path.start_with?("#{expanded}#{File::SEPARATOR}")
         end
       end
 
@@ -636,6 +797,7 @@ module HybridLoad
 
         parent.autoload(name, path)
         @owned_autoloads << { "constant" => cpath, "path" => path }
+        @owned_paths << path
       end
 
       def ensure_namespace(cpath)

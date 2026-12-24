@@ -37,6 +37,44 @@ jobs:
       - name: Run test suite
         run: rake test
 
+  rails-integration:
+    name: Rails ${{ matrix.rails-line }} / Ruby ${{ matrix.ruby }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rails-line: '7.1'
+            rails-version: '~> 7.1.0'
+            ruby: '3.1'
+          - rails-line: '7.2'
+            rails-version: '~> 7.2.0'
+            ruby: '3.1'
+          - rails-line: '8.0'
+            rails-version: '~> 8.0.0'
+            ruby: '3.2'
+          - rails-line: '8.1'
+            rails-version: '~> 8.1.0'
+            ruby: '3.2'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: false
+
+      - name: Install test dependencies
+        run: |
+          gem install rake minitest zeitwerk --no-document
+          gem install rails --version "${{ matrix.rails-version }}" --no-document
+
+      - name: Run Rails integration suite
+        run: ruby -Ilib:test test/rails_adapter_test.rb
+
   package:
     name: Build gem
     needs: test

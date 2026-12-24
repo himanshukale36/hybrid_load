@@ -100,6 +100,103 @@ class HybridLoadManifestTest < Minitest::Test
     end
   end
 
+  def test_writes_portable_relative_paths
+    Dir.mktmpdir do |parent|
+      source = File.join(parent, "source")
+      destination = File.join(parent, "destination")
+      FileUtils.mkdir_p(File.join(source, "app"))
+      File.write(File.join(source, "app", "user.rb"), "class HybridLoadPortableUser; end\n")
+      manifest_path = File.join(source, "manifest.json")
+
+      manifest = HybridLoad::Manifest.build(manifest_path, roots: [File.join(source, "app")])
+      payload = JSON.parse(File.read(manifest_path))
+
+      refute payload.fetch("roots").any? { |path| path.start_with?(File::SEPARATOR) }
+      refute payload.fetch("entries").any? { |entry| entry.fetch("path").start_with?(File::SEPARATOR) }
+
+      FileUtils.mkdir_p(destination)
+      FileUtils.cp_r(File.join(source, "app"), destination)
+      FileUtils.cp(manifest_path, destination)
+      loaded = HybridLoad::Manifest.load(File.join(destination, "manifest.json"))
+
+      assert_equal File.join(destination, "app"), loaded.roots.first
+      assert loaded.managed_path?(File.join(destination, "app", "user.rb"))
+      assert_equal manifest.entries.map { |entry| entry.fetch("constant") }, loaded.entries.map { |entry| entry.fetch("constant") }
+    end
+  end
+
+  def test_resolves_build_roots_from_the_working_directory
+    Dir.mktmpdir do |root|
+      Dir.chdir(root) do
+        FileUtils.mkdir_p("app/models")
+        File.write("app/models/user.rb", "class HybridLoadWorkingDirectoryUser; end\n")
+
+        manifest = HybridLoad::Manifest.build("tmp/cache/manifest.json", roots: ["app/models"])
+
+        assert_equal File.expand_path("app/models"), manifest.roots.first
+        assert File.exist?("tmp/cache/manifest.json")
+      end
+    end
+  end
+
+  def test_reads_legacy_absolute_path_manifests
+    Dir.mktmpdir do |root|
+      source = File.join(root, "user.rb")
+      manifest_path = File.join(root, "manifest.json")
+      File.write(source, "class HybridLoadLegacyManifestUser; end\n")
+      manifest = HybridLoad::Manifest.build(manifest_path, roots: [root])
+      payload = JSON.parse(File.read(manifest_path))
+      entries = manifest.entries
+      roots = manifest.roots
+      ignore = manifest.ignored_paths
+      shadowed = manifest.shadowed
+      payload["version"] = 1
+      payload["roots"] = roots
+      payload["ignore"] = ignore
+      payload["shadowed"] = shadowed
+      payload["entries"] = entries
+      payload["digest"] = Digest::SHA256.hexdigest(JSON.generate(entries))
+      payload["fingerprint"] = Digest::SHA256.hexdigest(JSON.generate(
+        "version" => 1,
+        "roots" => roots,
+        "ignore" => ignore,
+        "shadowed" => shadowed,
+        "entries" => entries
+      ))
+      File.write(manifest_path, JSON.generate(payload))
+
+      loaded = HybridLoad::Manifest.load(manifest_path)
+
+      assert_equal manifest.entries, loaded.entries
+    end
+  end
+
+  def test_rejects_a_manifest_without_a_digest
+    Dir.mktmpdir do |root|
+      source = File.join(root, "user.rb")
+      manifest_path = File.join(root, "manifest.json")
+      File.write(source, "class HybridLoadMissingDigest; end\n")
+      HybridLoad::Manifest.build(manifest_path, roots: [root])
+      payload = JSON.parse(File.read(manifest_path))
+      payload["digest"] = nil
+      File.write(manifest_path, JSON.generate(payload))
+
+      assert_raises(HybridLoad::Manifest::Error) { HybridLoad::Manifest.load(manifest_path) }
+    end
+  end
+
+  def test_rechecks_filesystem_paths_after_a_successful_validation
+    Dir.mktmpdir do |root|
+      source = File.join(root, "user.rb")
+      File.write(source, "class HybridLoadRevalidated; end\n")
+      manifest = HybridLoad::Manifest.new(roots: [root]).build
+
+      FileUtils.rm(source)
+
+      assert_raises(HybridLoad::Manifest::Error) { manifest.validate! }
+    end
+  end
+
   def test_rejects_symlink_directory_cycles
     Dir.mktmpdir do |root|
       FileUtils.mkdir_p(File.join(root, "nested"))

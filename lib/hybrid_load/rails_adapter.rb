@@ -9,9 +9,6 @@ module HybridLoad
 
       unless @hybrid_boot_installed
         require "rails/application" unless defined?(Rails::Application)
-        Rails::Application.initializer("hybrid_load.hybrid_boot", before: :eager_load!) do |app|
-          app.config.eager_load = false
-        end
         Rails::Application.initializer("hybrid_load.hybrid_preload") do |app|
           app.config.after_initialize do
             Rails.autoloaders.main.preload(preload) unless preload.empty?
