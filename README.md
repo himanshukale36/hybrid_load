@@ -53,7 +53,7 @@ HybridLoad has one Rails boot mode:
 
 1. Read the prebuilt constant-to-file manifest.
 2. Install autoload mappings for the application tree.
-3. Disable full Rails eager loading.
+3. Preserve Rails' configured eager-loading policy.
 4. Optionally preload constants listed in `HYBRID_LOAD_PRELOAD`.
 5. Load every other file on first use.
 
@@ -116,7 +116,7 @@ HYBRID_LOAD_MANIFEST=tmp/cache/rails/autoload_manifest.json \
   bundle exec rake hybrid_load:build
 ```
 
-The manifest stores absolute paths. Build it in the same checkout directory used by the Rails process. If development and production have different autoload roots, build separate manifests, for example:
+Manifest paths are stored relative to the manifest file, so a generated manifest can move with the application checkout. If development and production have different autoload roots, build separate manifests, for example:
 
 ```bash
 HYBRID_LOAD_ROOTS="$(pwd)/app/models:$(pwd)/app/controllers:$(pwd)/app/services:$(pwd)/lib:$(pwd)/lib/mailer_previews" \
@@ -225,11 +225,21 @@ These are isolated child-process loader timings, not whole Rails application tim
 
 By default, each case runs 30 alternating-order samples and reports median, p95, minimum, and maximum for total, manifest generation, setup, and load time, plus RSS, allocated objects, and GC counts. Set `HYBRID_LOAD_BENCH_RAW=1` to also emit every sample. The script does not claim PSS/USS or filesystem-cache independence. Treat the output as workload-specific measurements; it is not a production performance guarantee.
 
-The regression matrix contains 10 scenario tests and verifies constant resolution, ignored files, explicit namespaces, overlapping roots, hybrid preloading, and eager compatibility.
+The regression matrix contains scenario tests and verifies constant resolution, ignored files, explicit namespaces, overlapping roots, hybrid preloading, eager compatibility, scoped constant lookup, and portable manifests. Rails integration tests boot a real fixture application across the supported Rails compatibility matrix in CI.
 
 ### Rails application measurements
 
 The repository does not contain a production Rails fixture, database, or a reproducible system-call capture. Any application-specific boot numbers should therefore be published as externally supplied measurements with the Rails/Ruby/OS, manifest size, cache state, preload set, and exact commands recorded. Do not compare them with the synthetic benchmark above without matching policies and environments.
+
+For a reproducible Puma smoke measurement, the fixture can be run with:
+
+```bash
+HYBRID_LOAD_MANIFEST=/path/to/manifest.json \
+RAILS_APP_ROOT=test/fixtures/rails_app \
+  bundle exec ruby benchmark/rails_puma.rb
+```
+
+The command reports boot time, first-request latency, and the Puma process RSS. Use `HYBRID_LOAD_MODE=zeitwerk` for the corresponding Zeitwerk run.
 
 ## Fallback and limitations
 
@@ -238,8 +248,6 @@ HybridLoad supports production and development and replaces the Rails main autol
 Use Zeitwerk instead if the application:
 
 - changes autoload roots dynamically without a reload cycle;
-- deploys the application under a different absolute path after generating the manifest; or
-- requires custom root namespaces or collapsed directories; or
 - depends on loader APIs that are not represented in the manifest.
 
 To disable HybridLoad, remove or comment out the `HybridLoad.enable!` block in `config/boot.rb`. Rails will use Zeitwerk normally.

@@ -20,6 +20,31 @@ class HybridLoadLoaderTest < Minitest::Test
     end
   end
 
+  def test_supports_custom_root_namespaces
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "widget.rb"), "class HybridLoadCustomRoot::Widget; end\n")
+      Object.const_set(:HybridLoadCustomRoot, Module.new) unless Object.const_defined?(:HybridLoadCustomRoot, false)
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.push_dir(root, namespace: HybridLoadCustomRoot).setup
+
+      assert_equal File.expand_path(File.join(root, "widget.rb")), HybridLoadCustomRoot.autoload?(:Widget)
+      assert_equal "HybridLoadCustomRoot::Widget", HybridLoadCustomRoot::Widget.name
+    end
+  end
+
+  def test_supports_collapsed_directories
+    Dir.mktmpdir do |root|
+      collapsed = File.join(root, "concerns")
+      FileUtils.mkdir_p(collapsed)
+      File.write(File.join(collapsed, "hybrid_load_collapsed_user.rb"), "class HybridLoadCollapsedUser; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.collapse(collapsed).setup
+
+      assert_equal File.expand_path(File.join(collapsed, "hybrid_load_collapsed_user.rb")), Object.autoload?(:HybridLoadCollapsedUser)
+      assert_equal "HybridLoadCollapsedUser", HybridLoadCollapsedUser.name
+    end
+  end
+
   def test_enables_reload_mode
     Dir.mktmpdir do |root|
       manifest = HybridLoad::Manifest.new(roots: [root]).build
@@ -95,16 +120,18 @@ class HybridLoadLoaderTest < Minitest::Test
     end
   end
 
-  def test_walks_the_namespace_chain_and_top_level_fallback
+  def test_does_not_fall_back_to_a_top_level_constant_for_scoped_lookup
     Dir.mktmpdir do |root|
       File.write("#{root}/hybrid_load_admin.rb", "module HybridLoadAdmin; end\n")
-      File.write("#{root}/no_such_constant.rb", "class NoSuchConstant; end\n")
+      File.write("#{root}/hybrid_load_top_level_user.rb", "class HybridLoadTopLevelUser; end\n")
       loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
 
       loader.setup
 
-      assert_equal "NoSuchConstant", HybridLoadAdmin.const_get(:NoSuchConstant, false).name
-      assert $LOADED_FEATURES.include?(File.expand_path("#{root}/no_such_constant.rb"))
+      assert_raises(NameError) do
+        HybridLoadAdmin.const_get(:HybridLoadTopLevelUser, false)
+      end
+      assert_equal File.expand_path("#{root}/hybrid_load_top_level_user.rb"), Object.autoload?(:HybridLoadTopLevelUser)
     end
   end
 
@@ -229,6 +256,23 @@ class HybridLoadLoaderTest < Minitest::Test
     end
   end
 
+  def test_full_eager_load_honors_directory_exclusions
+    Dir.mktmpdir do |root|
+      excluded = File.join(root, "excluded")
+      FileUtils.mkdir_p(excluded)
+      File.write(File.join(root, "hybrid_load_eager_kept.rb"), "class HybridLoadEagerKept; end\n")
+      File.write(File.join(excluded, "hybrid_load_eager_excluded.rb"), "class HybridLoadEagerExcluded; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.do_not_eager_load(excluded).setup
+
+      loader.eager_load
+
+      assert Object.const_defined?(:HybridLoadEagerKept, false)
+      assert Object.const_defined?(:Excluded, false)
+      assert Object.const_get(:Excluded, false).autoload?(:HybridLoadEagerExcluded)
+    end
+  end
+
   def test_unload_removes_owned_synthetic_namespaces
     Dir.mktmpdir do |root|
       FileUtils.mkdir_p("#{root}/hybrid_load_unload_namespace/child")
@@ -304,6 +348,33 @@ class HybridLoadLoaderTest < Minitest::Test
     end
   end
 
+  def test_preserves_standard_library_native_extension_and_require_hook_loading
+    require "set"
+    require "digest/sha2"
+    assert_operator Digest::SHA256.digest("hybrid").bytesize, :>, 0
+
+    events = []
+    wrapper = Module.new do
+      define_method(:require) do |path|
+        events << path
+        super(path)
+      end
+    end
+    Kernel.prepend(wrapper)
+
+    Dir.mktmpdir do |root|
+      path = File.join(root, "hybrid_load_require_hook.rb")
+      File.write(path, "class HybridLoadRequireHook; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.setup
+
+      require path
+
+      assert_includes events, path
+      assert_equal "HybridLoadRequireHook", HybridLoadRequireHook.name
+    end
+  end
+
   def test_missing_constant_definition_raises_name_error_without_recursing
     Dir.mktmpdir do |root|
       File.write(File.join(root, "hybrid_load_missing_definition.rb"), "class HybridLoadOther; end\n")
@@ -341,7 +412,9 @@ class HybridLoadLoaderTest < Minitest::Test
   def test_handles_concurrent_first_use_without_duplicate_load_failures
     Dir.mktmpdir do |root|
       File.write("#{root}/hybrid_load_concurrent.rb", "class HybridLoadConcurrent; VALUE = 42; end\n")
+      loaded = []
       loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.on_load { |cpath, _value, _path| loaded << cpath }
       loader.setup
 
       threads = 16.times.map do
@@ -349,6 +422,7 @@ class HybridLoadLoaderTest < Minitest::Test
       end
 
       assert_equal Array.new(16, 42), threads.map(&:value)
+      assert_equal ["HybridLoadConcurrent"], loaded
     end
   end
 

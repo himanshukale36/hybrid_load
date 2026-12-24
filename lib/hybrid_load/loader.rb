@@ -4,15 +4,17 @@ module HybridLoad
   module ConstMissingHook
     class << self
       def register(manifest)
-        manifests << manifest unless manifests.include?(manifest)
+        manifests_mutex.synchronize do
+          manifests << manifest unless manifests.include?(manifest)
+        end
       end
 
       def unregister(manifest)
-        manifests.delete(manifest)
+        manifests_mutex.synchronize { manifests.delete(manifest) }
       end
 
       def each_manifest
-        manifests.reverse_each { |manifest| yield manifest }
+        manifests_snapshot.reverse_each { |manifest| yield manifest }
       end
 
       def constant_added(namespace, name)
@@ -21,17 +23,14 @@ module HybridLoad
 
       def manifest_for_file(path)
         expanded = File.expand_path(path.to_s)
-        manifests.reverse_each do |manifest|
-          return manifest if manifest.owned_autoloads.any? { |entry| entry.fetch("path") == expanded }
-        end
-        manifests.reverse_each do |manifest|
+        manifests_snapshot.reverse_each do |manifest|
           return manifest if manifest.managed_path?(expanded)
         end
         nil
       end
 
       def namespace_owned_by_other?(owner, parent, name, value)
-        manifests.any? do |manifest|
+        manifests_snapshot.any? do |manifest|
           manifest != owner && manifest.owned_namespaces.any? do |entry|
             entry.fetch("parent").equal?(parent) &&
               entry.fetch("name") == name &&
@@ -41,6 +40,14 @@ module HybridLoad
       end
 
       private
+        def manifests_snapshot
+          manifests_mutex.synchronize { manifests.dup }
+        end
+
+        def manifests_mutex
+          @manifests_mutex ||= Mutex.new
+        end
+
         def manifests
           @manifests ||= []
         end
@@ -89,7 +96,7 @@ module HybridLoad
       caller_path = caller_locations(1, 10).map(&:absolute_path).compact.find { |candidate| candidate != __FILE__ }
       resolved = if caller_path
         candidate = File.expand_path(path.to_s, File.dirname(caller_path))
-        File.file?(candidate) ? candidate : "#{candidate}.rb"
+        [candidate, "#{candidate}.rb", "#{candidate}.#{RbConfig::CONFIG.fetch("DLEXT", "so")}"].find { |file| File.file?(file) } || candidate
       end
       manifest = resolved && HybridLoad::ConstMissingHook.manifest_for_file(resolved)
       required = resolved ? require(resolved) : hybrid_load_original_require_relative(path)
@@ -141,12 +148,15 @@ module HybridLoad
     end
 
     def push_dir(path, namespace: Object, **)
-      unless namespace == Object
-        raise Manifest::UnsupportedLayout, "custom root namespaces are not supported by HybridLoad"
+      raise Manifest::Error, "cannot add an autoload root after setup" if @setup
+
+      unless namespace.is_a?(Module)
+        raise Manifest::Error, "autoload root namespace must be a module or class"
       end
 
       path = File.expand_path(path.to_s)
       @dirs << path unless @dirs.include?(path)
+      @manifest.namespace_root!(path, namespace) unless namespace == Object
       self
     end
 
@@ -279,8 +289,11 @@ module HybridLoad
       self
     end
 
-    def collapse(*)
-      raise Manifest::UnsupportedLayout, "collapsed directories are not supported by HybridLoad"
+    def collapse(*paths)
+      raise Manifest::Error, "cannot collapse a directory after setup" if @setup
+
+      @manifest.collapse(paths)
+      self
     end
 
     def diagnostics

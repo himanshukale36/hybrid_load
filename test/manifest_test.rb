@@ -100,6 +100,31 @@ class HybridLoadManifestTest < Minitest::Test
     end
   end
 
+  def test_writes_portable_relative_paths
+    Dir.mktmpdir do |parent|
+      source = File.join(parent, "source")
+      destination = File.join(parent, "destination")
+      FileUtils.mkdir_p(File.join(source, "app"))
+      File.write(File.join(source, "app", "user.rb"), "class HybridLoadPortableUser; end\n")
+      manifest_path = File.join(source, "manifest.json")
+
+      manifest = HybridLoad::Manifest.build(manifest_path, roots: [File.join(source, "app")])
+      payload = JSON.parse(File.read(manifest_path))
+
+      refute payload.fetch("roots").any? { |path| path.start_with?(File::SEPARATOR) }
+      refute payload.fetch("entries").any? { |entry| entry.fetch("path").start_with?(File::SEPARATOR) }
+
+      FileUtils.mkdir_p(destination)
+      FileUtils.cp_r(File.join(source, "app"), destination)
+      FileUtils.cp(manifest_path, destination)
+      loaded = HybridLoad::Manifest.load(File.join(destination, "manifest.json"))
+
+      assert_equal File.join(destination, "app"), loaded.roots.first
+      assert loaded.managed_path?(File.join(destination, "app", "user.rb"))
+      assert_equal manifest.entries.map { |entry| entry.fetch("constant") }, loaded.entries.map { |entry| entry.fetch("constant") }
+    end
+  end
+
   def test_rejects_symlink_directory_cycles
     Dir.mktmpdir do |root|
       FileUtils.mkdir_p(File.join(root, "nested"))
