@@ -24,6 +24,9 @@ module HybridLoad
       def manifest_for_file(path)
         expanded = File.expand_path(path.to_s)
         manifests_snapshot.reverse_each do |manifest|
+          return manifest if manifest.owns_path?(expanded)
+        end
+        manifests_snapshot.reverse_each do |manifest|
           return manifest if manifest.managed_path?(expanded)
         end
         nil
@@ -134,6 +137,8 @@ module HybridLoad
       @load_callbacks = []
       @unload_callbacks = []
       @diagnostics = []
+      @root_namespaces = {}
+      @collapse_paths = []
       @setup = false
     end
 
@@ -156,7 +161,10 @@ module HybridLoad
 
       path = File.expand_path(path.to_s)
       @dirs << path unless @dirs.include?(path)
-      @manifest.namespace_root!(path, namespace) unless namespace == Object
+      unless namespace == Object
+        @root_namespaces[path] = namespace
+        @manifest.namespace_root!(path, namespace)
+      end
       self
     end
 
@@ -292,7 +300,9 @@ module HybridLoad
     def collapse(*paths)
       raise Manifest::Error, "cannot collapse a directory after setup" if @setup
 
-      @manifest.collapse(paths)
+      expanded_paths = paths.map { |path| File.expand_path(path.to_s) }
+      @collapse_paths |= expanded_paths
+      @manifest.collapse(expanded_paths)
       self
     end
 
@@ -345,6 +355,8 @@ module HybridLoad
         inflector: @inflector,
         ignore: @manifest.ignored_paths
       ).build
+      @root_namespaces.each { |path, namespace| replacement.namespace_root!(path, namespace) }
+      replacement.collapse(@collapse_paths) unless @collapse_paths.empty?
       HybridLoad::ConstMissingHook.unregister(@manifest)
       unload_managed_constants
       @manifest = replacement

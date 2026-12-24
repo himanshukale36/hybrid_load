@@ -23,11 +23,19 @@ class HybridLoadLoaderTest < Minitest::Test
   def test_supports_custom_root_namespaces
     Dir.mktmpdir do |root|
       File.write(File.join(root, "widget.rb"), "class HybridLoadCustomRoot::Widget; end\n")
+      FileUtils.mkdir_p(File.join(root, "reports"))
+      File.write(File.join(root, "reports", "report.rb"), "class HybridLoadCustomRoot::Reports::Report; end\n")
       Object.const_set(:HybridLoadCustomRoot, Module.new) unless Object.const_defined?(:HybridLoadCustomRoot, false)
       loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
-      loader.push_dir(root, namespace: HybridLoadCustomRoot).setup
+      loader.enable_reloading.push_dir(root, namespace: HybridLoadCustomRoot).setup
 
       assert_equal File.expand_path(File.join(root, "widget.rb")), HybridLoadCustomRoot.autoload?(:Widget)
+      assert_equal "HybridLoadCustomRoot::Widget", HybridLoadCustomRoot::Widget.name
+      assert_equal "HybridLoadCustomRoot", loader.cpath_expected_at(root)
+      assert_equal "HybridLoadCustomRoot::Reports", loader.cpath_expected_at(File.join(root, "reports"))
+
+      loader.reload
+
       assert_equal "HybridLoadCustomRoot::Widget", HybridLoadCustomRoot::Widget.name
     end
   end
@@ -35,13 +43,36 @@ class HybridLoadLoaderTest < Minitest::Test
   def test_supports_collapsed_directories
     Dir.mktmpdir do |root|
       collapsed = File.join(root, "concerns")
-      FileUtils.mkdir_p(collapsed)
+      nested = File.join(collapsed, "hybrid_load_collapsed_reports")
+      FileUtils.mkdir_p(nested)
       File.write(File.join(collapsed, "hybrid_load_collapsed_user.rb"), "class HybridLoadCollapsedUser; end\n")
+      File.write(File.join(nested, "user.rb"), "class HybridLoadCollapsedReports::User; end\n")
       loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
-      loader.collapse(collapsed).setup
+      loader.enable_reloading.collapse(collapsed).setup
 
       assert_equal File.expand_path(File.join(collapsed, "hybrid_load_collapsed_user.rb")), Object.autoload?(:HybridLoadCollapsedUser)
       assert_equal "HybridLoadCollapsedUser", HybridLoadCollapsedUser.name
+      assert_equal "Object", loader.cpath_expected_at(collapsed)
+      assert_equal "HybridLoadCollapsedReports", loader.cpath_expected_at(nested)
+
+      loader.reload
+
+      assert_equal "HybridLoadCollapsedUser", HybridLoadCollapsedUser.name
+      assert_equal "HybridLoadCollapsedReports::User", HybridLoadCollapsedReports::User.name
+    end
+  end
+
+  def test_applies_multiple_collapsed_ancestors
+    Dir.mktmpdir do |root|
+      nested = File.join(root, "one", "two")
+      FileUtils.mkdir_p(nested)
+      path = File.join(nested, "hybrid_load_multiple_collapse.rb")
+      File.write(path, "class HybridLoadMultipleCollapse; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.collapse(File.join(root, "one"), nested).setup
+
+      assert_equal path, Object.autoload?(:HybridLoadMultipleCollapse)
+      assert_equal "HybridLoadMultipleCollapse", HybridLoadMultipleCollapse.name
     end
   end
 
@@ -267,7 +298,7 @@ class HybridLoadLoaderTest < Minitest::Test
 
       loader.eager_load
 
-      assert Object.const_defined?(:HybridLoadEagerKept, false)
+      assert_nil Object.autoload?(:HybridLoadEagerKept)
       assert Object.const_defined?(:Excluded, false)
       assert Object.const_get(:Excluded, false).autoload?(:HybridLoadEagerExcluded)
     end
@@ -349,8 +380,11 @@ class HybridLoadLoaderTest < Minitest::Test
   end
 
   def test_preserves_standard_library_native_extension_and_require_hook_loading
+    require "rubygems"
+    require "rake"
     require "set"
     require "digest/sha2"
+    assert_equal Gem::Specification.find_by_name("rake").version.to_s, Rake::VERSION
     assert_operator Digest::SHA256.digest("hybrid").bytesize, :>, 0
 
     events = []
@@ -423,6 +457,42 @@ class HybridLoadLoaderTest < Minitest::Test
 
       assert_equal Array.new(16, 42), threads.map(&:value)
       assert_equal ["HybridLoadConcurrent"], loaded
+    end
+  end
+
+  def test_stress_tests_concurrent_manifest_access_and_callbacks
+    Dir.mktmpdir do |root|
+      path = File.join(root, "hybrid_load_concurrent_access.rb")
+      File.write(path, "class HybridLoadConcurrentAccess; VALUE = 42; end\n")
+      loaded = Queue.new
+      unloaded = Queue.new
+      errors = Queue.new
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.on_load { |cpath, _value, _source| loaded << cpath }
+      loader.on_unload { |cpath, _value, _source| unloaded << cpath }
+      loader.enable_reloading.setup
+
+      threads = 16.times.map do
+        Thread.new do
+          25.times do
+            HybridLoadConcurrentAccess::VALUE
+            manifest = loader.manifest
+            raise "missing path index" unless manifest.managed_path?(path)
+            raise "missing constant index" unless manifest.path_for("HybridLoadConcurrentAccess") == path
+            manifest.notify_loaded_path(path)
+          rescue StandardError => error
+            errors << error
+          end
+        end
+      end
+      threads.each(&:join)
+
+      assert errors.empty?, errors.size.times.map { errors.pop.message }.join("\n")
+      assert_equal ["HybridLoadConcurrentAccess"], loaded.size.times.map { loaded.pop }
+
+      loader.unload
+
+      assert_equal ["HybridLoadConcurrentAccess"], unloaded.size.times.map { unloaded.pop }
     end
   end
 

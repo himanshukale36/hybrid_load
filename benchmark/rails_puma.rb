@@ -10,6 +10,7 @@ app_root = File.expand_path(ENV.fetch("RAILS_APP_ROOT"))
 port = Integer(ENV.fetch("PORT", "9299"))
 uri = URI("http://127.0.0.1:#{port}/")
 manifest = ENV["HYBRID_LOAD_MANIFEST"]
+manifest = File.expand_path(manifest) if manifest
 mode = ENV.fetch("HYBRID_LOAD_MODE", "hybrid_load")
 
 environment = {
@@ -19,6 +20,14 @@ environment = {
 environment["HYBRID_LOAD_MANIFEST"] = manifest if manifest
 
 started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+begin
+  probe = TCPSocket.new("127.0.0.1", port)
+  probe.close
+  raise "port #{port} is already in use"
+rescue Errno::ECONNREFUSED
+  nil
+end
+
 pid = Process.spawn(
   environment,
   RbConfig.ruby,
@@ -36,6 +45,9 @@ pid = Process.spawn(
 begin
   Timeout.timeout(Integer(ENV.fetch("HYBRID_LOAD_PUMA_TIMEOUT", "60"))) do
     loop do
+      if Process.waitpid(pid, Process::WNOHANG)
+        raise "Puma exited before binding to port #{port}"
+      end
       begin
         socket = TCPSocket.new("127.0.0.1", port)
         socket.close
@@ -45,6 +57,7 @@ begin
       end
     end
   end
+  raise "Puma process exited during startup" unless Process.kill(0, pid)
   ready = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
   request_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -67,5 +80,12 @@ begin
   )
 ensure
   Process.kill("TERM", pid) rescue nil
-  Process.wait(pid) rescue nil
+  begin
+    Timeout.timeout(10) { Process.wait(pid) }
+  rescue Timeout::Error
+    Process.kill("KILL", pid) rescue nil
+    Process.wait(pid) rescue nil
+  rescue Errno::ECHILD
+    nil
+  end
 end

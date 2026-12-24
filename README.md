@@ -59,6 +59,8 @@ HybridLoad has one Rails boot mode:
 
 Development reloads are supported. Rails reloads unload managed constants, rebuilds the manifest from the configured roots, and reinstalls the mappings.
 
+HybridLoad wraps `Kernel#require` and `Kernel#require_relative` only to deliver managed-file load callbacks. Both hooks delegate to Ruby's original implementation; `require_relative` resolves `.rb` and native-extension candidates before delegating. Standard-library, RubyGems, and third-party require-hook behavior is covered by the compatibility tests.
+
 ## Eager loading versus lazy loading
 
 `HybridLoad::Loader#setup` installs an autoload for every constant in the manifest; it does not load those files immediately. Therefore, everything is lazy-loaded by default and is loaded when the constant is first referenced.
@@ -234,12 +236,15 @@ The repository does not contain a production Rails fixture, database, or a repro
 For a reproducible Puma smoke measurement, the fixture can be run with:
 
 ```bash
+gem install rails -v '~> 8.1' puma --no-document
 HYBRID_LOAD_MANIFEST=/path/to/manifest.json \
 RAILS_APP_ROOT=test/fixtures/rails_app \
-  bundle exec ruby benchmark/rails_puma.rb
+  ruby -Ilib benchmark/rails_puma.rb
 ```
 
 The command reports boot time, first-request latency, and the Puma process RSS. Use `HYBRID_LOAD_MODE=zeitwerk` for the corresponding Zeitwerk run.
+
+The benchmark intentionally uses direct RubyGems installation because this repository does not ship a `Gemfile`; Rails and Puma are benchmark-only dependencies and are not runtime gem dependencies.
 
 ## Fallback and limitations
 
