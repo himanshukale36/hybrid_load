@@ -110,4 +110,31 @@ class HybridLoadManifestTest < Minitest::Test
       end
     end
   end
+
+  def test_accepts_unicode_constant_names
+    Dir.mktmpdir do |root|
+      path = File.join(root, "étage.rb")
+      File.write(path, "class Étage; end\n")
+      manifest = HybridLoad::Manifest.new(roots: [root]).build
+
+      assert_equal "Étage", manifest.entries.fetch(0).fetch("constant")
+      manifest.install
+      assert_equal "Étage", Étage.name
+    end
+  end
+
+  def test_preserves_existing_manifest_permissions_when_publishing
+    Dir.mktmpdir do |root|
+      source = File.join(root, "user.rb")
+      manifest_path = File.join(root, "manifest.json")
+      File.write(source, "class HybridLoadPermissionUser; end\n")
+      File.write(manifest_path, "old")
+      File.chmod(0o640, manifest_path)
+      manifest = HybridLoad::Manifest.new(roots: [root]).build
+
+      manifest.write(manifest_path)
+
+      assert_equal 0o640, File.stat(manifest_path).mode & 0o777
+    end
+  end
 end

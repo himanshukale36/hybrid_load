@@ -2,7 +2,7 @@
 
 ## 0.2.0 - 2026-12-24
 
-- Scoped constant lookup across independent loaders and removed unrelated top-level fallback.
+- Scoped constant lookup across independent loaders while retaining the top-level fallback for compatibility.
 - Added ownership-safe reloads, real load/unload callbacks, diagnostics, and concurrency regressions.
 - Added validated, fingerprinted manifests with relative-path loading, path-boundary checks, atomic writes, and symlink-cycle protection.
 - Added Rails main-autoloader integration coverage, CLI inflection configuration, and reproducible median/p95 benchmark policies.

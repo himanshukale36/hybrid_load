@@ -30,7 +30,9 @@ else
     Usage: hybrid_load build PATH
 
     HYBRID_LOAD_ROOTS=/app/app/models:/app/app/services hybrid_load build tmp/cache/rails/autoload_manifest.json
-    HYBRID_LOAD_INFLECTIONS=html_parser=HTMLParser hybrid_load build tmp/cache/rails/autoload_manifest.json
+    HYBRID_LOAD_ROOTS=/app/app/models:/app/app/services \
+      HYBRID_LOAD_INFLECTIONS=html_parser=HTMLParser \
+      hybrid_load build tmp/cache/rails/autoload_manifest.json
   USAGE
   exit 1
 end

@@ -18,6 +18,7 @@ SCENARIOS = [
 CHILD = <<~'RUBY'
   require "json"
   require "benchmark"
+  require "etc"
 
   roots = ENV.fetch("HYBRID_LOAD_BENCH_ROOTS").split(File::PATH_SEPARATOR)
   expected = JSON.parse(ENV.fetch("HYBRID_LOAD_BENCH_EXPECTED"))
@@ -146,11 +147,21 @@ def percentile(values, fraction)
   sorted[[((sorted.length - 1) * fraction).ceil, sorted.length - 1].min]
 end
 
+def median(values)
+  sorted = values.sort
+  return 0.0 if sorted.empty?
+
+  middle = sorted.length / 2
+  return sorted[middle].to_f if sorted.length.odd?
+
+  (sorted[middle - 1] + sorted[middle]).to_f / 2
+end
+
 def summarize(results)
   %w[total setup load manifest_generation rss_bytes_before rss_bytes_after allocated_objects gc_count].to_h do |metric|
     values = results.map { |result| result.fetch(metric) }
     [metric, {
-      "median" => percentile(values, 0.50),
+      "median" => median(values),
       "p95" => percentile(values, 0.95),
       "min" => values.min,
       "max" => values.max
@@ -166,12 +177,12 @@ Dir.mktmpdir("hybrid-load-benchmark") do |directory|
     root = File.join(directory, name)
     roots, ignored, expected = build_scenario(name, count, root)
     manifest_path = File.join(root, "manifest.json")
-    manifest_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    HybridLoad::Manifest.build(manifest_path, roots: roots, ignore: ignored)
-    manifest_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - manifest_started
-
     results = Hash.new { |hash, key| hash[key] = [] }
     samples.times do |sample|
+      manifest_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      HybridLoad::Manifest.build(manifest_path, roots: roots, ignore: ignored)
+      manifest_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - manifest_started
+
       policies.rotate(sample % policies.length).each do |policy|
         ["zeitwerk", "hybrid_load"].rotate(sample % 2).each do |kind|
           result = run_case(kind, policy, roots, ignored, manifest_path, expected, manifest_seconds)

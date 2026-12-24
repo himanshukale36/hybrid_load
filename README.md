@@ -17,7 +17,7 @@ bundle add hybrid_load
 This adds the gem to the `Gemfile` and installs the bundle, similar to adding an npm package with `npm install`. If you prefer to edit the `Gemfile` manually, add:
 
 ```ruby
-gem "hybrid_load", "~> 0.2", require: false
+gem "hybrid_load", "~> 0.2"
 ```
 
 Then run:
@@ -51,7 +51,7 @@ Development reloads are supported. Rails reloads unload managed constants, rebui
 If you have not already installed it, add HybridLoad to the application `Gemfile`:
 
 ```ruby
-gem "hybrid_load", "~> 0.2", require: false
+gem "hybrid_load", "~> 0.2"
 ```
 
 Then install the bundle:
@@ -69,9 +69,9 @@ HYBRID_LOAD_ROOTS="$(pwd)/app/models:$(pwd)/app/controllers:$(pwd)/app/services:
   bundle exec hybrid_load build tmp/cache/rails/autoload_manifest.json
 ```
 
-For Rails applications, the preferred build path boots the application and reuses
-the active Rails autoloader's inflector and ignore configuration. It also includes
-roots that Rails has ignored by default:
+For an application that already boots successfully with HybridLoad enabled, the
+Rails-aware task reuses the active Rails autoloader's inflector and ignore
+configuration. It also includes roots that Rails has ignored by default:
 
 ```bash
 HYBRID_LOAD_MANIFEST=tmp/cache/rails/autoload_manifest.json \
@@ -88,11 +88,14 @@ HYBRID_LOAD_ROOTS="$(pwd)/app/models:$(pwd)/app/controllers:$(pwd)/app/services:
 Custom basename inflections can be supplied to the CLI as a comma-separated mapping:
 
 ```bash
+HYBRID_LOAD_ROOTS="$(pwd)/app/models:$(pwd)/app/controllers:$(pwd)/app/services:$(pwd)/lib" \
 HYBRID_LOAD_INFLECTIONS=html_parser=HTMLParser,api=API \
   bundle exec hybrid_load build tmp/cache/rails/autoload_manifest.json
 ```
 
 For an existing Rails application, `bundle exec rake hybrid_load:build` derives roots and the configured inflector from the booted Rails autoloader.
+Use the standalone CLI with explicit `HYBRID_LOAD_ROOTS` for the first manifest
+build or to recover from a manifest that prevents Rails from booting.
 
 Rebuild the manifest when files or autoload roots are added, removed, renamed, or moved. Development reloads also rebuild the in-memory manifest from its configured roots.
 

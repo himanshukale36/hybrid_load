@@ -10,6 +10,7 @@ module HybridLoad
   class Manifest
     VERSION = 1
     SCHEMA = "hybrid_load_manifest"
+    CONSTANT_NAME_PATTERN = /\A\p{Lu}[\p{L}\p{M}\p{N}_]*\z/u
 
     class Error < StandardError; end
     class UnsupportedLayout < Error; end
@@ -70,6 +71,7 @@ module HybridLoad
       @on_load_callbacks = []
       @on_unload_callbacks = []
       @notified_constants = Set.new
+      @installed = false
       index_entries!
     end
 
@@ -111,6 +113,12 @@ module HybridLoad
       temporary.write(payload)
       temporary.flush
       temporary.fsync
+      mode = if File.exist?(path)
+        File.stat(path).mode & 0o777
+      else
+        0o644
+      end
+      File.chmod(mode, temporary.path)
       temporary.close
       File.rename(temporary.path, path)
       temporary = nil
@@ -142,7 +150,7 @@ module HybridLoad
       end
 
       constants = @entries.map { |entry| entry.fetch("constant") }
-      unless constants.all? { |constant| constant.match?(/\A[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*\z/) }
+      unless constants.all? { |constant| constant.split("::").all? { |part| part.match?(CONSTANT_NAME_PATTERN) } }
         raise Error, "autoload manifest contains an invalid constant path"
       end
       if constants.uniq.length != constants.length
@@ -155,6 +163,12 @@ module HybridLoad
 
     def install(exclude_roots: [])
       entries = @entries.reject { |entry| excluded_root?(entry, exclude_roots) }
+      if @installed
+        return self if @active_entries == entries
+
+        raise Error, "manifest has already been installed"
+      end
+
       @active_entries = entries
       @owned_autoloads = []
       @owned_namespaces = []
@@ -163,7 +177,20 @@ module HybridLoad
       entries.sort_by { |entry| [entry.fetch("constant").count("::"), entry.fetch("constant")] }.each do |entry|
         install_manifest_entry(entry)
       end
+      @installed = true
 
+      self
+    end
+
+    def reset_runtime_state
+      @owned_autoloads = []
+      @owned_namespaces = []
+      @on_load_callbacks = []
+      @on_unload_callbacks = []
+      @notified_constants = Set.new
+      @active_entries = nil
+      @installed = false
+      index_entries!
       self
     end
 
@@ -191,14 +218,6 @@ module HybridLoad
       entry && entry.fetch("path")
     end
 
-    def record_loaded_constant(cpath)
-      path = path_for(cpath)
-      return unless path
-      return if @owned_autoloads.any? { |entry| entry.fetch("constant") == cpath }
-
-      @owned_autoloads << { "constant" => cpath, "path" => path }
-    end
-
     def managed_path?(path)
       expanded = File.expand_path(path.to_s)
       @entries.any? { |entry| entry.fetch("path") == expanded }
@@ -210,11 +229,14 @@ module HybridLoad
       return unless entry
 
       cpath = entry.fetch("constant")
+      return unless @owned_autoloads.any? { |owned| owned.fetch("constant") == cpath }
+
       notify_loaded(cpath, load_constant(cpath))
     end
 
     def notify_loaded(cpath, value)
-      record_loaded_constant(cpath)
+      return unless @owned_autoloads.any? { |entry| entry.fetch("constant") == cpath }
+
       path = path_for(cpath)
       return if @notified_constants.include?(cpath)
 
@@ -222,7 +244,11 @@ module HybridLoad
       @on_load_callbacks.each do |registered_cpath, callback|
         next unless registered_cpath == :ANY || registered_cpath.to_s == cpath
 
-        callback.call(cpath, value, path)
+        if registered_cpath == :ANY
+          callback.call(cpath, value, path)
+        else
+          callback.call(value, path)
+        end
       end
     end
 
@@ -231,7 +257,11 @@ module HybridLoad
       @on_unload_callbacks.each do |registered_cpath, callback|
         next unless registered_cpath == :ANY || registered_cpath.to_s == cpath
 
-        callback.call(cpath, value, path)
+        if registered_cpath == :ANY
+          callback.call(cpath, value, path)
+        else
+          callback.call(value, path)
+        end
       end
     end
 
@@ -247,7 +277,6 @@ module HybridLoad
 
       value = namespace.const_get(name, false)
       install_children(cpath, value) if value.is_a?(Module)
-      notify_loaded(cpath, value) if path_for(cpath)
     rescue NameError
       nil
     end
@@ -365,6 +394,10 @@ module HybridLoad
 
     def load_constant(cpath)
       parent, name = resolve_constant_parent(cpath)
+      unless parent.const_defined?(name, false)
+        raise NameError.new("uninitialized constant #{cpath}", name)
+      end
+
       parent.const_get(name, false)
     end
 

@@ -27,6 +27,16 @@ module HybridLoad
         nil
       end
 
+      def namespace_owned_by_other?(owner, parent, name, value)
+        manifests.any? do |manifest|
+          manifest != owner && manifest.owned_namespaces.any? do |entry|
+            entry.fetch("parent").equal?(parent) &&
+              entry.fetch("name") == name &&
+              entry.fetch("value").equal?(value)
+          end
+        end
+      end
+
       private
         def manifests
           @manifests ||= []
@@ -129,6 +139,8 @@ module HybridLoad
     end
 
     def setup
+      return self if @setup
+
       if @manifest.digest
         @manifest.validate!
         diagnose(:validate, entries: @manifest.entries.length)
@@ -168,8 +180,11 @@ module HybridLoad
 
       directory = File.expand_path(path.to_s)
       raise Manifest::Error, "#{directory} is not a directory" unless File.directory?(directory)
-      entries = @manifest.entries.select { |entry| entry.fetch("path").start_with?("#{directory}#{File::SEPARATOR}") }
-      raise Manifest::Error, "I do not manage #{directory}" if entries.empty?
+      validate_managed_directory!(directory)
+      entries = @manifest.entries.select do |entry|
+        entry.fetch("path").start_with?("#{directory}#{File::SEPARATOR}") &&
+          !excluded_path?(entry.fetch("path"))
+      end
 
       entries.each { |entry| @manifest.load_constant(entry.fetch("constant")) }
       self
@@ -189,6 +204,7 @@ module HybridLoad
       @manifest.entries.each do |entry|
         constant = entry.fetch("constant")
         next unless constant == cpath || constant.start_with?("#{cpath}::")
+        next if excluded_path?(entry.fetch("path"))
 
         @manifest.load_constant(constant)
       end
@@ -329,6 +345,8 @@ module HybridLoad
         $LOADED_FEATURES.delete_if do |feature|
           paths.include?(File.expand_path(feature))
         end
+        @manifest.reset_runtime_state
+        @diagnostic_manifest = nil
       end
 
       def notify_unload(cpath, path)
@@ -361,9 +379,9 @@ module HybridLoad
         value = entry.fetch("value")
         return unless parent.const_defined?(name, false)
         return if parent.autoload?(name)
-        return if parent.const_source_location(name, false)
         current = parent.const_get(name, false)
         return unless current.equal?(value)
+        return if HybridLoad::ConstMissingHook.namespace_owned_by_other?(@manifest, parent, name, current)
         return unless current.constants(false).empty?
 
         parent.send(:remove_const, name)
@@ -387,6 +405,24 @@ module HybridLoad
 
       def fallback_excluded_roots
         []
+      end
+
+      def validate_managed_directory!(directory)
+        managed = @dirs.any? do |root|
+          directory == root || directory.start_with?("#{root}#{File::SEPARATOR}")
+        end
+        ignored = @manifest.ignored_paths.any? do |path|
+          directory == path || directory.start_with?("#{path}#{File::SEPARATOR}")
+        end
+
+        raise Manifest::Error, "I do not manage #{directory}" unless managed && !ignored
+      end
+
+      def excluded_path?(path)
+        expanded = File.expand_path(path.to_s)
+        @eager_load_exclusions.any? do |excluded|
+          expanded == excluded || expanded.start_with?("#{excluded}#{File::SEPARATOR}")
+        end
       end
 
       def install_diagnostics
