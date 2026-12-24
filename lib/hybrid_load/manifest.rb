@@ -150,7 +150,9 @@ module HybridLoad
       end
 
       constants = @entries.map { |entry| entry.fetch("constant") }
-      unless constants.all? { |constant| constant.split("::").all? { |part| part.match?(CONSTANT_NAME_PATTERN) } }
+      unless constants.all? do |constant|
+        !constant.empty? && constant.split("::", -1).all? { |part| part.match?(CONSTANT_NAME_PATTERN) }
+      end
         raise Error, "autoload manifest contains an invalid constant path"
       end
       if constants.uniq.length != constants.length
@@ -223,12 +225,21 @@ module HybridLoad
       @entries.any? { |entry| entry.fetch("path") == expanded }
     end
 
-    def notify_loaded_path(path)
+    def record_fallback_load(cpath)
+      path = path_for(cpath)
+      return unless path
+      return if @owned_autoloads.any? { |entry| entry.fetch("constant") == cpath }
+
+      @owned_autoloads << { "constant" => cpath, "path" => path }
+    end
+
+    def notify_loaded_path(path, fallback: false)
       expanded = File.expand_path(path.to_s)
       entry = @entries.find { |candidate| candidate.fetch("path") == expanded }
       return unless entry
 
       cpath = entry.fetch("constant")
+      record_fallback_load(cpath) if fallback
       return unless @owned_autoloads.any? { |owned| owned.fetch("constant") == cpath }
 
       notify_loaded(cpath, load_constant(cpath))
@@ -394,11 +405,25 @@ module HybridLoad
 
     def load_constant(cpath)
       parent, name = resolve_constant_parent(cpath)
+      loaded_fallback = false
+      unless parent.const_defined?(name, false)
+        path = path_for(cpath)
+        raise NameError.new("uninitialized constant #{cpath}", name) unless path
+
+        require path
+        loaded_fallback = true
+      end
+
       unless parent.const_defined?(name, false)
         raise NameError.new("uninitialized constant #{cpath}", name)
       end
 
-      parent.const_get(name, false)
+      value = parent.const_get(name, false)
+      if loaded_fallback
+        record_fallback_load(cpath)
+        notify_loaded(cpath, value)
+      end
+      value
     end
 
     private

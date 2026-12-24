@@ -6,7 +6,11 @@ namespace :hybrid_load do
 
     loader = Rails.autoloaders.main
     roots = loader.dirs(ignored: true)
-    ignored = loader.instance_variable_get(:@ignored_paths).to_a
+    ignored = if loader.is_a?(HybridLoad::Loader)
+      loader.manifest.ignored_paths
+    else
+      loader.instance_variable_get(:@ignored_paths).to_a
+    end
     output = ENV.fetch("HYBRID_LOAD_MANIFEST", "tmp/cache/rails/autoload_manifest.json")
 
     HybridLoad::Manifest.build(

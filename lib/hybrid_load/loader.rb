@@ -22,6 +22,9 @@ module HybridLoad
       def manifest_for_file(path)
         expanded = File.expand_path(path.to_s)
         manifests.reverse_each do |manifest|
+          return manifest if manifest.owned_autoloads.any? { |entry| entry.fetch("path") == expanded }
+        end
+        manifests.reverse_each do |manifest|
           return manifest if manifest.managed_path?(expanded)
         end
         nil
@@ -51,6 +54,7 @@ module HybridLoad
           if (path = manifest.path_for(cpath))
             require path
             value = manifest.load_constant(cpath)
+            manifest.record_fallback_load(cpath)
             manifest.notify_loaded(cpath, value)
             return value
           elsif manifest.namespace_path?(cpath)
@@ -80,11 +84,32 @@ module HybridLoad
     end
   end
 
+  module RequireRelativeHook
+    def require_relative(path)
+      caller_path = caller_locations(1, 10).map(&:absolute_path).compact.find { |candidate| candidate != __FILE__ }
+      resolved = if caller_path
+        candidate = File.expand_path(path.to_s, File.dirname(caller_path))
+        File.file?(candidate) ? candidate : "#{candidate}.rb"
+      end
+      manifest = resolved && HybridLoad::ConstMissingHook.manifest_for_file(resolved)
+      required = resolved ? require(resolved) : hybrid_load_original_require_relative(path)
+      manifest&.notify_loaded_path(resolved, fallback: true) if required
+      required
+    end
+  end
+
   unless Kernel.method_defined?(:hybrid_load_original_require)
     Kernel.send(:alias_method, :hybrid_load_original_require, :require)
     Kernel.send(:define_method, :require, RequireHook.instance_method(:require))
     Kernel.singleton_class.send(:alias_method, :hybrid_load_original_require, :require)
     Kernel.singleton_class.send(:define_method, :require, RequireHook.instance_method(:require))
+  end
+
+  unless Kernel.method_defined?(:hybrid_load_original_require_relative)
+    Kernel.send(:alias_method, :hybrid_load_original_require_relative, :require_relative)
+    Kernel.send(:define_method, :require_relative, RequireRelativeHook.instance_method(:require_relative))
+    Kernel.singleton_class.send(:alias_method, :hybrid_load_original_require_relative, :require_relative)
+    Kernel.singleton_class.send(:define_method, :require_relative, RequireRelativeHook.instance_method(:require_relative))
   end
 
   class Loader

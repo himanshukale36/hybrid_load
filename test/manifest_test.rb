@@ -137,4 +137,17 @@ class HybridLoadManifestTest < Minitest::Test
       assert_equal 0o640, File.stat(manifest_path).mode & 0o777
     end
   end
+
+  def test_rejects_empty_and_trailing_constant_paths
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "user.rb"), "class HybridLoadUser; end\n")
+
+      assert_raises(HybridLoad::Manifest::Error) do
+        HybridLoad::Manifest.new(roots: [root], inflector: ->(_basename, _path) { "" }).build
+      end
+      assert_raises(HybridLoad::Manifest::Error) do
+        HybridLoad::Manifest.new(roots: [root], inflector: ->(_basename, _path) { "User::" }).build
+      end
+    end
+  end
 end

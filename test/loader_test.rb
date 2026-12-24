@@ -250,8 +250,12 @@ class HybridLoadLoaderTest < Minitest::Test
         path_b = File.join(root_b, "hybrid_load_overlap.rb")
         File.write(path_a, "class HybridLoadOverlap; end\n")
         File.write(path_b, "class HybridLoadOverlap; end\n")
+        loaded_a = []
+        loaded_b = []
         loader_a = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_a]).build)
         loader_b = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_b]).build)
+        loader_a.on_load { |cpath, value, source| loaded_a << [cpath, value, source] }
+        loader_b.on_load { |cpath, value, source| loaded_b << [cpath, value, source] }
 
         loader_a.setup
         loader_b.setup
@@ -260,7 +264,43 @@ class HybridLoadLoaderTest < Minitest::Test
 
         assert_equal "HybridLoadOverlap", HybridLoadOverlap.name
         assert_equal File.expand_path(path_a), $LOADED_FEATURES.find { |feature| feature == File.expand_path(path_a) }
+        assert_equal 1, loaded_a.length
+        assert_empty loaded_b
       end
+    end
+  end
+
+  def test_loads_and_unloads_deferred_children_under_a_preexisting_namespace
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "hybrid_load_preexisting.rb"), "module HybridLoadPreexisting; end\n")
+      FileUtils.mkdir_p(File.join(root, "hybrid_load_preexisting"))
+      File.write(File.join(root, "hybrid_load_preexisting", "child.rb"), "class HybridLoadPreexisting::Child; end\n")
+      require File.join(root, "hybrid_load_preexisting.rb")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.enable_reloading.setup
+      old_child = HybridLoadPreexisting::Child
+      loader.reload
+
+      refute_same old_child, HybridLoadPreexisting::Child
+    ensure
+      Object.send(:remove_const, :HybridLoadPreexisting) if Object.const_defined?(:HybridLoadPreexisting, false)
+    end
+  end
+
+  def test_notifies_managed_require_relative_dependencies_after_loading
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "hybrid_load_relative_a.rb"), "require_relative 'hybrid_load_relative_b'\nclass HybridLoadRelativeA; end\n")
+      File.write(File.join(root, "hybrid_load_relative_b.rb"), "class HybridLoadRelativeB; end\n")
+      loaded = []
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.on_load { |cpath, _value, _source| loaded << cpath }
+
+      loader.setup
+      HybridLoadRelativeA
+
+      assert_equal ["HybridLoadRelativeB", "HybridLoadRelativeA"].sort, loaded.sort
+      assert_equal 1, loaded.count { |cpath| cpath == "HybridLoadRelativeB" }
     end
   end
 

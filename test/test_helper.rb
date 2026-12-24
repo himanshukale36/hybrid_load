@@ -5,7 +5,7 @@ require_relative "../lib/hybrid_load"
 
 module HybridLoadTestCleanup
   def teardown
-    %i[HybridLoadUser HybridLoadBilling HybridLoadAdmin HybridLoadReloadable HybridLoadShared HybridLoadA HybridLoadB HybridLoadLazy HybridLoadCallback HybridLoadCallbackTargeted HybridLoadParent HybridLoadChild HybridLoadConcurrent HybridLoadRailsProbe HybridLoadCircularA HybridLoadCircularB HybridLoadFailed HybridLoadSetupAgain HybridLoadOverlap HybridLoadMissingDefinition HybridLoadOther NoSuchConstant].each do |name|
+    %i[HybridLoadUser HybridLoadBilling HybridLoadAdmin HybridLoadReloadable HybridLoadShared HybridLoadA HybridLoadB HybridLoadLazy HybridLoadCallback HybridLoadCallbackTargeted HybridLoadParent HybridLoadChild HybridLoadConcurrent HybridLoadRailsProbe HybridLoadCircularA HybridLoadCircularB HybridLoadFailed HybridLoadSetupAgain HybridLoadOverlap HybridLoadMissingDefinition HybridLoadOther HybridLoadPreexisting HybridLoadPreexistingChild HybridLoadRelativeA HybridLoadRelativeB NoSuchConstant].each do |name|
       Object.send(:remove_const, name) if Object.const_defined?(name, false)
     end
     super
