@@ -19,6 +19,14 @@ module HybridLoad
         each_manifest { |manifest| manifest.constant_added(namespace, name) }
       end
 
+      def manifest_for_file(path)
+        expanded = File.expand_path(path.to_s)
+        manifests.reverse_each do |manifest|
+          return manifest if manifest.managed_path?(expanded)
+        end
+        nil
+      end
+
       private
         def manifests
           @manifests ||= []
@@ -46,12 +54,28 @@ module HybridLoad
 
     private
       def const_added(name)
-        super
+        super if defined?(super)
         HybridLoad::ConstMissingHook.constant_added(self, name)
       end
   end
 
   Module.prepend(ConstMissingHook) unless Module.ancestors.include?(ConstMissingHook)
+
+  module RequireHook
+    def require(path)
+      manifest = HybridLoad::ConstMissingHook.manifest_for_file(path)
+      required = hybrid_load_original_require(path)
+      manifest&.notify_loaded_path(path) if required
+      required
+    end
+  end
+
+  unless Kernel.method_defined?(:hybrid_load_original_require)
+    Kernel.send(:alias_method, :hybrid_load_original_require, :require)
+    Kernel.send(:define_method, :require, RequireHook.instance_method(:require))
+    Kernel.singleton_class.send(:alias_method, :hybrid_load_original_require, :require)
+    Kernel.singleton_class.send(:define_method, :require, RequireHook.instance_method(:require))
+  end
 
   class Loader
     attr_reader :manifest, :root_mismatch

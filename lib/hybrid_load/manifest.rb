@@ -69,6 +69,7 @@ module HybridLoad
       @owned_namespaces = []
       @on_load_callbacks = []
       @on_unload_callbacks = []
+      @notified_constants = Set.new
       index_entries!
     end
 
@@ -198,9 +199,26 @@ module HybridLoad
       @owned_autoloads << { "constant" => cpath, "path" => path }
     end
 
+    def managed_path?(path)
+      expanded = File.expand_path(path.to_s)
+      @entries.any? { |entry| entry.fetch("path") == expanded }
+    end
+
+    def notify_loaded_path(path)
+      expanded = File.expand_path(path.to_s)
+      entry = @entries.find { |candidate| candidate.fetch("path") == expanded }
+      return unless entry
+
+      cpath = entry.fetch("constant")
+      notify_loaded(cpath, load_constant(cpath))
+    end
+
     def notify_loaded(cpath, value)
       record_loaded_constant(cpath)
       path = path_for(cpath)
+      return if @notified_constants.include?(cpath)
+
+      @notified_constants << cpath
       @on_load_callbacks.each do |registered_cpath, callback|
         next unless registered_cpath == :ANY || registered_cpath.to_s == cpath
 
