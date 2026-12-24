@@ -44,6 +44,29 @@ HybridLoad has one Rails boot mode:
 
 Development reloads are supported. Rails reloads unload managed constants, rebuilds the manifest from the configured roots, and reinstalls the mappings.
 
+## Eager loading versus lazy loading
+
+`HybridLoad::Loader#setup` installs an autoload for every constant in the manifest; it does not load those files immediately. Therefore, everything is lazy-loaded by default and is loaded when the constant is first referenced.
+
+Use `HYBRID_LOAD_PRELOAD` for the small set of constants that must be available during boot or before the first request:
+
+```bash
+HYBRID_LOAD_PRELOAD=User,Purchase,Link \
+  RAILS_ENV=production bundle exec rails runner 'puts :ready'
+```
+
+The same choices are available through the loader API:
+
+```ruby
+loader.setup
+loader.preload(%w[User Purchase Link]) # selective eager loading
+loader.eager_load                       # load every manifest entry
+loader.eager_load_dir("app/models")    # load one managed directory
+loader.eager_load_namespace(Admin)      # load one namespace
+```
+
+Use `do_not_eager_load` to exclude a managed root from eager-loading operations. The exclusion does not disable its autoloads; excluded constants remain available through lazy loading.
+
 ## Rails application setup
 
 ### 1. Add the gem
