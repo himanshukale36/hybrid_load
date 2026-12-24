@@ -34,4 +34,120 @@ class HybridLoadManifestTest < Minitest::Test
       assert_equal "HybridLoadBilling::Invoice", HybridLoadBilling::Invoice.name
     end
   end
+
+  def test_keeps_the_first_root_and_records_shadowed_files
+    Dir.mktmpdir do |first_root|
+      Dir.mktmpdir do |second_root|
+        File.write("#{first_root}/hybrid_load_user.rb", "class HybridLoadUser; VALUE = :first; end\n")
+        shadowed_path = "#{second_root}/hybrid_load_user.rb"
+        File.write(shadowed_path, "class HybridLoadUser; VALUE = :second; end\n")
+
+        manifest = HybridLoad::Manifest.new(roots: [first_root, second_root]).build
+
+        assert_equal [File.expand_path(shadowed_path)], manifest.shadowed
+        assert_equal File.expand_path("#{first_root}/hybrid_load_user.rb"), manifest.path_for("HybridLoadUser")
+      end
+    end
+  end
+
+  def test_exposes_expected_constant_paths
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p("#{root}/hybrid_load_billing")
+      file = "#{root}/hybrid_load_billing/invoice.rb"
+      File.write(file, "class HybridLoadBilling::Invoice; end\n")
+
+      manifest = HybridLoad::Manifest.new(roots: [root]).build
+
+      assert_equal "Object", manifest.cpath_expected_at(root)
+      assert_equal "HybridLoadBilling", manifest.cpath_expected_at("#{root}/hybrid_load_billing")
+      assert_equal "HybridLoadBilling::Invoice", manifest.cpath_expected_at(file)
+    end
+  end
+
+  def test_rejects_a_tampered_manifest_digest
+    Dir.mktmpdir do |root|
+      source = File.join(root, "user.rb")
+      manifest_path = File.join(root, "manifest.json")
+      File.write(source, "class HybridLoadUser; end\n")
+      HybridLoad::Manifest.build(manifest_path, roots: [root])
+      payload = JSON.parse(File.read(manifest_path))
+      payload["digest"] = "0" * 64
+      File.write(manifest_path, JSON.generate(payload))
+
+      assert_raises(HybridLoad::Manifest::Error) { HybridLoad::Manifest.load(manifest_path) }
+    end
+  end
+
+  def test_resolves_relative_manifest_paths_from_the_manifest_directory
+    Dir.mktmpdir do |parent|
+      root = File.join(parent, "app")
+      manifest_path = File.join(parent, "manifest.json")
+      FileUtils.mkdir_p(root)
+      File.write(File.join(root, "user.rb"), "class HybridLoadUser; end\n")
+      manifest = HybridLoad::Manifest.build(manifest_path, roots: [root])
+      payload = JSON.parse(File.read(manifest_path))
+      payload["roots"] = ["app"]
+      payload["entries"].each do |entry|
+        entry["path"] = entry.fetch("path").delete_prefix("#{parent}/")
+        entry["root"] = "app"
+      end
+      File.write(manifest_path, JSON.generate(payload))
+
+      loaded = HybridLoad::Manifest.load(manifest_path)
+
+      assert_equal manifest.roots, loaded.roots
+      assert_equal manifest.entries, loaded.entries
+    end
+  end
+
+  def test_rejects_symlink_directory_cycles
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "nested"))
+      File.symlink(root, File.join(root, "nested", "back_to_root"))
+
+      assert_raises(HybridLoad::Manifest::UnsupportedLayout) do
+        HybridLoad::Manifest.new(roots: [root]).build
+      end
+    end
+  end
+
+  def test_accepts_unicode_constant_names
+    Dir.mktmpdir do |root|
+      path = File.join(root, "étage.rb")
+      File.write(path, "class Étage; end\n")
+      manifest = HybridLoad::Manifest.new(roots: [root]).build
+
+      assert_equal "Étage", manifest.entries.fetch(0).fetch("constant")
+      manifest.install
+      assert_equal "Étage", Étage.name
+    end
+  end
+
+  def test_preserves_existing_manifest_permissions_when_publishing
+    Dir.mktmpdir do |root|
+      source = File.join(root, "user.rb")
+      manifest_path = File.join(root, "manifest.json")
+      File.write(source, "class HybridLoadPermissionUser; end\n")
+      File.write(manifest_path, "old")
+      File.chmod(0o640, manifest_path)
+      manifest = HybridLoad::Manifest.new(roots: [root]).build
+
+      manifest.write(manifest_path)
+
+      assert_equal 0o640, File.stat(manifest_path).mode & 0o777
+    end
+  end
+
+  def test_rejects_empty_and_trailing_constant_paths
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "user.rb"), "class HybridLoadUser; end\n")
+
+      assert_raises(HybridLoad::Manifest::Error) do
+        HybridLoad::Manifest.new(roots: [root], inflector: ->(_basename, _path) { "" }).build
+      end
+      assert_raises(HybridLoad::Manifest::Error) do
+        HybridLoad::Manifest.new(roots: [root], inflector: ->(_basename, _path) { "User::" }).build
+      end
+    end
+  end
 end

@@ -10,4 +10,6 @@ task :benchmark do
   ruby "benchmark/compare.rb"
 end
 
+load File.expand_path("lib/tasks/hybrid_load.rake", __dir__)
+
 task default: :test

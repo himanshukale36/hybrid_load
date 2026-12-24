@@ -62,7 +62,9 @@ jobs:
         run: |
           ruby -rrubygems/package -e '
             spec = Gem::Package.new(Dir["hybrid_load-*.gem"].first).spec
-            abort "unexpected gem metadata" unless spec.name == "hybrid_load" && spec.version.to_s == "0.1.0"
+            abort "unexpected gem metadata" unless spec.name == "hybrid_load"
+            abort "loader source missing from gem" unless spec.files.include?("lib/hybrid_load/loader.rb")
+            abort "manifest source missing from gem" unless spec.files.include?("lib/hybrid_load/manifest.rb")
           '
 
       - name: Upload gem artifact

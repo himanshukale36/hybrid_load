@@ -6,6 +6,32 @@ HybridLoad is a build-time, manifest-backed loader for large Ruby and Rails appl
 
 It maps constants to their source files during deployment, installs Ruby autoloads without scanning directories at boot, preloads only selected boot-critical constants, and loads the rest on demand. Its Rails integration uses the hybrid boot strategy in production and development.
 
+## Installation
+
+For a Rails application, add HybridLoad with Bundler:
+
+```bash
+bundle add hybrid_load
+```
+
+This adds the gem to the `Gemfile` and installs the bundle, similar to adding an npm package with `npm install`. If you prefer to edit the `Gemfile` manually, add:
+
+```ruby
+gem "hybrid_load", "~> 0.2"
+```
+
+Then run:
+
+```bash
+bundle install
+```
+
+For non-Rails Ruby applications, install the gem directly:
+
+```bash
+gem install hybrid_load
+```
+
 ## How hybrid boot works
 
 HybridLoad has one Rails boot mode:
@@ -18,14 +44,37 @@ HybridLoad has one Rails boot mode:
 
 Development reloads are supported. Rails reloads unload managed constants, rebuilds the manifest from the configured roots, and reinstalls the mappings.
 
+## Eager loading versus lazy loading
+
+`HybridLoad::Loader#setup` installs an autoload for every constant in the manifest; it does not load those files immediately. Therefore, everything is lazy-loaded by default and is loaded when the constant is first referenced.
+
+Use `HYBRID_LOAD_PRELOAD` for the small set of constants that must be available during boot or before the first request:
+
+```bash
+HYBRID_LOAD_PRELOAD=User,Purchase,Link \
+  RAILS_ENV=production bundle exec rails runner 'puts :ready'
+```
+
+The same choices are available through the loader API:
+
+```ruby
+loader.setup
+loader.preload(%w[User Purchase Link]) # selective eager loading
+loader.eager_load                       # load every manifest entry
+loader.eager_load_dir("app/models")    # load one managed directory
+loader.eager_load_namespace(Admin)      # load one namespace
+```
+
+Use `do_not_eager_load` to exclude a managed root from eager-loading operations. The exclusion does not disable its autoloads; excluded constants remain available through lazy loading.
+
 ## Rails application setup
 
 ### 1. Add the gem
 
-Add HybridLoad to the application `Gemfile`:
+If you have not already installed it, add HybridLoad to the application `Gemfile`:
 
 ```ruby
-gem "hybrid_load", require: false
+gem "hybrid_load", "~> 0.2"
 ```
 
 Then install the bundle:
@@ -43,12 +92,33 @@ HYBRID_LOAD_ROOTS="$(pwd)/app/models:$(pwd)/app/controllers:$(pwd)/app/services:
   bundle exec hybrid_load build tmp/cache/rails/autoload_manifest.json
 ```
 
+For an application that already boots successfully with HybridLoad enabled, the
+Rails-aware task reuses the active Rails autoloader's inflector and ignore
+configuration. It also includes roots that Rails has ignored by default:
+
+```bash
+HYBRID_LOAD_MANIFEST=tmp/cache/rails/autoload_manifest.json \
+  bundle exec rake hybrid_load:build
+```
+
 The manifest stores absolute paths. Build it in the same checkout directory used by the Rails process. If development and production have different autoload roots, build separate manifests, for example:
 
 ```bash
 HYBRID_LOAD_ROOTS="$(pwd)/app/models:$(pwd)/app/controllers:$(pwd)/app/services:$(pwd)/lib:$(pwd)/lib/mailer_previews" \
   bundle exec hybrid_load build tmp/cache/rails/autoload_manifest.development.json
 ```
+
+Custom basename inflections can be supplied to the CLI as a comma-separated mapping:
+
+```bash
+HYBRID_LOAD_ROOTS="$(pwd)/app/models:$(pwd)/app/controllers:$(pwd)/app/services:$(pwd)/lib" \
+HYBRID_LOAD_INFLECTIONS=html_parser=HTMLParser,api=API \
+  bundle exec hybrid_load build tmp/cache/rails/autoload_manifest.json
+```
+
+For an existing Rails application, `bundle exec rake hybrid_load:build` derives roots and the configured inflector from the booted Rails autoloader.
+Use the standalone CLI with explicit `HYBRID_LOAD_ROOTS` for the first manifest
+build or to recover from a manifest that prevents Rails from booting.
 
 Rebuild the manifest when files or autoload roots are added, removed, renamed, or moved. Development reloads also rebuild the in-memory manifest from its configured roots.
 
@@ -132,48 +202,19 @@ The matrix covers flat roots, nested namespaces, explicit namespaces, ignored fi
 
 ### Synthetic scenario benchmark
 
-These are isolated child-process loader timings, not whole Rails application timings:
+These are isolated child-process loader timings, not whole Rails application timings. The benchmark runs equivalent policy pairs for Zeitwerk and HybridLoad:
 
-| Scenario | Zeitwerk eager | HybridLoad eager compatibility | HybridLoad hybrid first-use |
-| --- | ---: | ---: | ---: |
-| 2,000 flat files | 0.106s | 0.084s | 0.029s |
-| 1,000 nested files | 0.066s | 0.055s | 0.019s |
-| Explicit namespace | 0.023s | 0.009s | 0.010s |
-| 1,500 ignored files | 0.084s | 0.067s | 0.024s |
-| Overlapping roots | 0.024s | 0.010s | 0.010s |
+- `full_eager`: load every manifest entry;
+- `lazy`: setup followed by first use; and
+- `selective_preload`: preload one boot-critical constant, then exercise the expected set.
+
+By default, each case runs 30 alternating-order samples and reports median, p95, minimum, and maximum for total, manifest generation, setup, and load time, plus RSS, allocated objects, and GC counts. Set `HYBRID_LOAD_BENCH_RAW=1` to also emit every sample. The script does not claim PSS/USS or filesystem-cache independence. Treat the output as workload-specific measurements; it is not a production performance guarantee.
 
 The regression matrix contains 10 scenario tests and verifies constant resolution, ignored files, explicit namespaces, overlapping roots, hybrid preloading, and eager compatibility.
 
-### Reference Rails application pilot
+### Rails application measurements
 
-This benchmark was run against a large Rails application using a local MySQL 8.4 database, 66 production autoload roots, and a 1,947-entry HybridLoad manifest. Each timing is a cold process boot.
-
-| Loader mode | Cold boot time | Under 5s |
-| --- | ---: | :---: |
-| Rails/Zeitwerk | 7.74–7.77s | No |
-| HybridLoad hybrid mode | 3.57–3.62s | Yes |
-
-HybridLoad hybrid mode was approximately 55% faster than the normal application boot and passed full production initialization, real database queries, representative models, and nested application constants.
-
-File-related system calls during the application boot were reduced as follows:
-
-| Metric | Rails/Zeitwerk | HybridLoad hybrid | Change |
-| --- | ---: | ---: | ---: |
-| Total file-related calls | 269,794 | 235,975 | 12.5% fewer |
-| `openat` | 96,635 | 88,869 | 8.0% fewer |
-| `newfstatat` | 29,220 | 21,849 | 25.2% fewer |
-| `readlink` | 142,559 | 124,441 | 12.7% fewer |
-
-### Development pilot
-
-The same Rails application was booted in development with 68 autoload roots. Development Zeitwerk is already lazy, so startup is comparable rather than dramatically faster:
-
-| Loader mode | Cold boot time |
-| --- | ---: |
-| Rails/Zeitwerk development | 3.27s |
-| HybridLoad development | 3.22–3.37s |
-
-HybridLoad development also passed `Rails.application.reloader.reload!` and rebuilt the manifest successfully.
+The repository does not contain a production Rails fixture, database, or a reproducible system-call capture. Any application-specific boot numbers should therefore be published as externally supplied measurements with the Rails/Ruby/OS, manifest size, cache state, preload set, and exact commands recorded. Do not compare them with the synthetic benchmark above without matching policies and environments.
 
 ## Fallback and limitations
 
@@ -183,6 +224,7 @@ Use Zeitwerk instead if the application:
 
 - changes autoload roots dynamically without a reload cycle;
 - deploys the application under a different absolute path after generating the manifest; or
-- requires unsupported custom loader callbacks.
+- requires custom root namespaces or collapsed directories; or
+- depends on loader APIs that are not represented in the manifest.
 
 To disable HybridLoad, remove or comment out the `HybridLoad.enable!` block in `config/boot.rb`. Rails will use Zeitwerk normally.

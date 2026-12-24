@@ -79,4 +79,307 @@ class HybridLoadLoaderTest < Minitest::Test
       assert loader.reloading_enabled?
     end
   end
+
+  def test_repeated_setup_is_idempotent_and_preserves_reload_ownership
+    Dir.mktmpdir do |root|
+      path = File.join(root, "hybrid_load_setup_again.rb")
+      File.write(path, "class HybridLoadSetupAgain; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.enable_reloading.setup
+      loader.setup
+
+      assert_equal File.expand_path(path), Object.autoload?(:HybridLoadSetupAgain)
+      loader.reload
+      assert_equal File.expand_path(path), Object.autoload?(:HybridLoadSetupAgain)
+    end
+  end
+
+  def test_walks_the_namespace_chain_and_top_level_fallback
+    Dir.mktmpdir do |root|
+      File.write("#{root}/hybrid_load_admin.rb", "module HybridLoadAdmin; end\n")
+      File.write("#{root}/no_such_constant.rb", "class NoSuchConstant; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.setup
+
+      assert_equal "NoSuchConstant", HybridLoadAdmin.const_get(:NoSuchConstant, false).name
+      assert $LOADED_FEATURES.include?(File.expand_path("#{root}/no_such_constant.rb"))
+    end
+  end
+
+  def test_reloading_one_loader_does_not_remove_another_loaders_namespace
+    Dir.mktmpdir do |root_a|
+      Dir.mktmpdir do |root_b|
+        FileUtils.mkdir_p("#{root_a}/hybrid_load_shared")
+        FileUtils.mkdir_p("#{root_b}/hybrid_load_shared")
+        File.write("#{root_a}/hybrid_load_shared/alpha.rb", "class HybridLoadShared::Alpha; end\n")
+        File.write("#{root_b}/hybrid_load_shared/beta.rb", "class HybridLoadShared::Beta; end\n")
+
+        loader_a = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_a]).build)
+        loader_b = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_b]).build)
+        loader_a.enable_reloading.setup
+        loader_b.setup
+
+        assert_equal "HybridLoadShared::Alpha", HybridLoadShared::Alpha.name
+        assert_equal "HybridLoadShared::Beta", HybridLoadShared::Beta.name
+
+        loader_a.reload
+
+        assert_equal "HybridLoadShared::Beta", HybridLoadShared::Beta.name
+        assert_equal "HybridLoadShared::Alpha", HybridLoadShared::Alpha.name
+      end
+    end
+  end
+
+  def test_independent_loaders_keep_their_const_missing_lookup_scoped
+    Dir.mktmpdir do |root_a|
+      Dir.mktmpdir do |root_b|
+        FileUtils.mkdir_p("#{root_a}/hybrid_load_a")
+        File.write("#{root_a}/hybrid_load_a.rb", "module HybridLoadA; Thing; end\n")
+        File.write("#{root_a}/hybrid_load_a/thing.rb", "class HybridLoadA::Thing; end\n")
+        File.write("#{root_b}/hybrid_load_b.rb", "module HybridLoadB; end\n")
+
+        loader_a = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_a]).build)
+        loader_b = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_b]).build)
+        loader_a.setup
+        loader_b.setup
+
+        loader_a.eager_load
+
+        assert_equal "HybridLoadA::Thing", HybridLoadA::Thing.name
+      end
+    end
+  end
+
+  def test_installs_implicit_namespaces_lazily_and_resolves_namespace_chains
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p("#{root}/hybrid_load_lazy/child")
+      File.write("#{root}/hybrid_load_lazy/child/helper.rb", "class HybridLoadLazy::Child::Helper; end\n")
+      File.write("#{root}/hybrid_load_lazy.rb", "module HybridLoadLazy; module Child; Helper; end; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.setup
+
+      assert Object.autoload?(:HybridLoadLazy)
+      assert_equal "constant", defined?(HybridLoadLazy::Child::Helper)
+      assert_equal "HybridLoadLazy::Child::Helper", HybridLoadLazy::Child::Helper.name
+    end
+  end
+
+  def test_runs_load_and_unload_callbacks_for_managed_constants
+    Dir.mktmpdir do |root|
+      path = File.join(root, "hybrid_load_callback.rb")
+      File.write(path, "class HybridLoadCallback; VALUE = 1; end\n")
+      loaded = []
+      unloaded = []
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.on_load { |cpath, value, source| loaded << [cpath, value, source] }
+      loader.on_unload { |cpath, value, source| unloaded << [cpath, value, source] }
+      loader.enable_reloading.setup
+
+      assert_equal 1, HybridLoadCallback::VALUE
+      assert_equal 1, loaded.count { |event| event.first == "HybridLoadCallback" }
+      assert_equal File.expand_path(path), loaded.last.last
+      assert_includes loader.diagnostics.map { |event| event.fetch(:event) }, :load
+
+      loader.reload
+
+      assert_equal 1, unloaded.count { |event| event.first == "HybridLoadCallback" }
+      assert_equal File.expand_path(path), unloaded.last.last
+    end
+  end
+
+  def test_targeted_callbacks_receive_value_and_path
+    Dir.mktmpdir do |root|
+      path = File.join(root, "hybrid_load_callback_targeted.rb")
+      File.write(path, "class HybridLoadCallbackTargeted; end\n")
+      loaded = []
+      unloaded = []
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.on_load("HybridLoadCallbackTargeted") { |value, source| loaded << [value, source] }
+      loader.on_unload("HybridLoadCallbackTargeted") { |value, source| unloaded << [value, source] }
+      loader.enable_reloading.setup
+
+      assert_equal "HybridLoadCallbackTargeted", HybridLoadCallbackTargeted.name
+      assert_equal [[HybridLoadCallbackTargeted, File.expand_path(path)]], loaded
+
+      loader.reload
+
+      assert_equal "HybridLoadCallbackTargeted", unloaded.first.first.name
+      assert_equal File.expand_path(path), unloaded.first.last
+    end
+  end
+
+  def test_eager_load_dir_validates_managed_directories_and_exclusions
+    Dir.mktmpdir do |root|
+      empty_root = File.join(root, "empty")
+      FileUtils.mkdir_p(empty_root)
+      File.write(File.join(root, "hybrid_load_eager_dir.rb"), "class HybridLoadEagerDir; end\n")
+      outside = Dir.mktmpdir
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.do_not_eager_load(root).setup
+
+      assert_same loader, loader.eager_load_dir(empty_root)
+      assert_same loader, loader.eager_load_dir(root)
+      assert_raises(HybridLoad::Manifest::Error) { loader.eager_load_dir(outside) }
+      assert Object.autoload?(:HybridLoadEagerDir)
+    ensure
+      FileUtils.remove_entry(outside) if outside && File.exist?(outside)
+    end
+  end
+
+  def test_unload_removes_owned_synthetic_namespaces
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p("#{root}/hybrid_load_unload_namespace/child")
+      File.write("#{root}/hybrid_load_unload_namespace/child/helper.rb", "class HybridLoadUnloadNamespace::Child::Helper; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.setup
+      assert_equal "HybridLoadUnloadNamespace::Child::Helper", HybridLoadUnloadNamespace::Child::Helper.name
+      loader.unload
+
+      refute Object.const_defined?(:HybridLoadUnloadNamespace, false)
+    end
+  end
+
+  def test_overlapping_manifest_does_not_claim_another_loaders_constant
+    Dir.mktmpdir do |root_a|
+      Dir.mktmpdir do |root_b|
+        path_a = File.join(root_a, "hybrid_load_overlap.rb")
+        path_b = File.join(root_b, "hybrid_load_overlap.rb")
+        File.write(path_a, "class HybridLoadOverlap; end\n")
+        File.write(path_b, "class HybridLoadOverlap; end\n")
+        loaded_a = []
+        loaded_b = []
+        loader_a = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_a]).build)
+        loader_b = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root_b]).build)
+        loader_a.on_load { |cpath, value, source| loaded_a << [cpath, value, source] }
+        loader_b.on_load { |cpath, value, source| loaded_b << [cpath, value, source] }
+
+        loader_a.setup
+        loader_b.setup
+        HybridLoadOverlap
+        loader_b.unload
+
+        assert_equal "HybridLoadOverlap", HybridLoadOverlap.name
+        assert_equal File.expand_path(path_a), $LOADED_FEATURES.find { |feature| feature == File.expand_path(path_a) }
+        assert_equal 1, loaded_a.length
+        assert_empty loaded_b
+      end
+    end
+  end
+
+  def test_loads_and_unloads_deferred_children_under_a_preexisting_namespace
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "hybrid_load_preexisting.rb"), "module HybridLoadPreexisting; end\n")
+      FileUtils.mkdir_p(File.join(root, "hybrid_load_preexisting"))
+      File.write(File.join(root, "hybrid_load_preexisting", "child.rb"), "class HybridLoadPreexisting::Child; end\n")
+      require File.join(root, "hybrid_load_preexisting.rb")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.enable_reloading.setup
+      old_child = HybridLoadPreexisting::Child
+      loader.reload
+
+      refute_same old_child, HybridLoadPreexisting::Child
+    ensure
+      Object.send(:remove_const, :HybridLoadPreexisting) if Object.const_defined?(:HybridLoadPreexisting, false)
+    end
+  end
+
+  def test_notifies_managed_require_relative_dependencies_after_loading
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "hybrid_load_relative_a.rb"), "require_relative 'hybrid_load_relative_b'\nclass HybridLoadRelativeA; end\n")
+      File.write(File.join(root, "hybrid_load_relative_b.rb"), "class HybridLoadRelativeB; end\n")
+      loaded = []
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.on_load { |cpath, _value, _source| loaded << cpath }
+
+      loader.setup
+      HybridLoadRelativeA
+
+      assert_equal ["HybridLoadRelativeB", "HybridLoadRelativeA"].sort, loaded.sort
+      assert_equal 1, loaded.count { |cpath| cpath == "HybridLoadRelativeB" }
+    end
+  end
+
+  def test_missing_constant_definition_raises_name_error_without_recursing
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "hybrid_load_missing_definition.rb"), "class HybridLoadOther; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.setup
+
+      assert_raises(NameError) { HybridLoadMissingDefinition }
+    end
+  end
+
+  def test_preserves_ruby_lexical_inherited_and_private_constant_lookup
+    Dir.mktmpdir do |root|
+      File.write("#{root}/hybrid_load_parent.rb", <<~RUBY)
+        class HybridLoadParent
+          SECRET = :ok
+          private_constant :SECRET
+        end
+      RUBY
+      File.write("#{root}/hybrid_load_child.rb", <<~RUBY)
+        class HybridLoadChild < HybridLoadParent
+          VALUE = SECRET
+        end
+      RUBY
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.setup
+      loader.eager_load
+
+      assert_equal :ok, HybridLoadChild::VALUE
+      assert_raises(NameError) { HybridLoadChild.const_get(:SECRET, false) }
+    end
+  end
+
+  def test_handles_concurrent_first_use_without_duplicate_load_failures
+    Dir.mktmpdir do |root|
+      File.write("#{root}/hybrid_load_concurrent.rb", "class HybridLoadConcurrent; VALUE = 42; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.setup
+
+      threads = 16.times.map do
+        Thread.new { HybridLoadConcurrent::VALUE }
+      end
+
+      assert_equal Array.new(16, 42), threads.map(&:value)
+    end
+  end
+
+  def test_recovers_from_a_failed_require
+    Dir.mktmpdir do |root|
+      path = File.join(root, "hybrid_load_failed.rb")
+      File.write(path, "raise 'temporary failure'\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+      loader.enable_reloading
+      loader.setup
+
+      assert_raises(RuntimeError) { HybridLoadFailed }
+      File.write(path, "class HybridLoadFailed; end\n")
+
+      loader.reload
+
+      assert_equal "HybridLoadFailed", HybridLoadFailed.name
+    end
+  end
+
+  def test_handles_circular_constant_references
+    Dir.mktmpdir do |root|
+      File.write("#{root}/hybrid_load_circular_a.rb", "class HybridLoadCircularA; HybridLoadCircularB; end\n")
+      File.write("#{root}/hybrid_load_circular_b.rb", "class HybridLoadCircularB; HybridLoadCircularA; end\n")
+      loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
+
+      loader.setup
+      loader.eager_load
+
+      assert_equal "HybridLoadCircularA", HybridLoadCircularA.name
+      assert_equal "HybridLoadCircularB", HybridLoadCircularB.name
+    end
+  end
 end
