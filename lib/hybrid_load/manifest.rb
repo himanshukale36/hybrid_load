@@ -324,10 +324,10 @@ module HybridLoad
       return [name.to_s] if namespace == Object
 
       prefix = namespace.name
-      return [] unless prefix && !prefix.empty?
+      return [name.to_s] unless prefix && !prefix.empty?
 
       parts = prefix.split("::")
-      (parts.length).downto(1).map { |index| (parts[0, index] + [name.to_s]).join("::") }
+      (parts.length).downto(1).map { |index| (parts[0, index] + [name.to_s]).join("::") } + [name.to_s]
     end
 
     def materialize_namespace(cpath)

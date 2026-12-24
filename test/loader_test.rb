@@ -80,19 +80,16 @@ class HybridLoadLoaderTest < Minitest::Test
     end
   end
 
-  def test_does_not_fall_back_to_an_unrelated_top_level_constant
+  def test_walks_the_namespace_chain_and_top_level_fallback
     Dir.mktmpdir do |root|
-      File.write("#{root}/hybrid_load_admin.rb", "module HybridLoadAdmin; NoSuchConstant; end\n")
+      File.write("#{root}/hybrid_load_admin.rb", "module HybridLoadAdmin; end\n")
       File.write("#{root}/no_such_constant.rb", "class NoSuchConstant; end\n")
       loader = HybridLoad::Loader.new(HybridLoad::Manifest.new(roots: [root]).build)
 
       loader.setup
 
-      autoload_path = Object.autoload?(:NoSuchConstant)
-      Object.send(:remove_const, :NoSuchConstant)
-      assert_raises(NameError) { HybridLoadAdmin.send(:const_missing, :NoSuchConstant) }
-      refute $LOADED_FEATURES.include?(File.expand_path("#{root}/no_such_constant.rb"))
-      Object.autoload(:NoSuchConstant, autoload_path)
+      assert_equal "NoSuchConstant", HybridLoadAdmin.const_get(:NoSuchConstant, false).name
+      assert $LOADED_FEATURES.include?(File.expand_path("#{root}/no_such_constant.rb"))
     end
   end
 
