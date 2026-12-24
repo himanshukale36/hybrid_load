@@ -1,6 +1,6 @@
 # HybridLoad
 
-[![CI](https://github.com/himanshukale36/hybrid_load/actions/workflows/ci.yml/badge.svg)](https://github.com/himanshukale36/hybrid_load/actions/workflows/ci.yml)
+[![CI](https://github.com/himanshukale36/hybrid_load/actions/workflows/ci.yml/badge.svg)](https://github.com/himanshukale36/hybrid_load/actions/workflows/ci.yml) [![Gem Version](https://img.shields.io/gem/v/hybrid_load.svg)](https://rubygems.org/gems/hybrid_load)
 
 HybridLoad is a build-time, manifest-backed loader for large Ruby and Rails applications.
 
