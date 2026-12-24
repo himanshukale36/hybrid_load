@@ -32,6 +32,21 @@ For non-Rails Ruby applications, install the gem directly:
 gem install hybrid_load
 ```
 
+## Releasing
+
+Releases are published to RubyGems.org by GitHub Actions when a version tag is
+pushed. Configure a RubyGems trusted publisher for this repository using
+workflow `.github/workflows/release.yml` and the GitHub environment `release`,
+then push a tag matching the gem version:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow uses RubyGems Trusted Publishing, so no long-lived API token is
+stored in the repository.
+
 ## How hybrid boot works
 
 HybridLoad has one Rails boot mode:
