@@ -6,6 +6,32 @@ HybridLoad is a build-time, manifest-backed loader for large Ruby and Rails appl
 
 It maps constants to their source files during deployment, installs Ruby autoloads without scanning directories at boot, preloads only selected boot-critical constants, and loads the rest on demand. Its Rails integration uses the hybrid boot strategy in production and development.
 
+## Installation
+
+For a Rails application, add HybridLoad with Bundler:
+
+```bash
+bundle add hybrid_load
+```
+
+This adds the gem to the `Gemfile` and installs the bundle, similar to adding an npm package with `npm install`. If you prefer to edit the `Gemfile` manually, add:
+
+```ruby
+gem "hybrid_load", "~> 0.2", require: false
+```
+
+Then run:
+
+```bash
+bundle install
+```
+
+For non-Rails Ruby applications, install the gem directly:
+
+```bash
+gem install hybrid_load
+```
+
 ## How hybrid boot works
 
 HybridLoad has one Rails boot mode:
@@ -22,10 +48,10 @@ Development reloads are supported. Rails reloads unload managed constants, rebui
 
 ### 1. Add the gem
 
-Add HybridLoad to the application `Gemfile`:
+If you have not already installed it, add HybridLoad to the application `Gemfile`:
 
 ```ruby
-gem "hybrid_load", require: false
+gem "hybrid_load", "~> 0.2", require: false
 ```
 
 Then install the bundle:
